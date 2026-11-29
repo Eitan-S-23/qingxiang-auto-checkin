@@ -12,6 +12,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -198,6 +199,7 @@ def case(monkeypatch):
     monkeypatch.setattr(widget, "PAGE_CREATE_TIMEOUT_SECONDS", 0.06)
     monkeypatch.setattr(widget, "NAVIGATION_TIMEOUT_SECONDS", 0.06)
     monkeypatch.setattr(widget, "SDK_LOAD_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(widget, "WIDGET_RENDER_TIMEOUT_SECONDS", 0.25)
     monkeypatch.setattr(widget, "POLL_INTERVAL_SECONDS", 0.003)
     monkeypatch.setattr(widget, "SCREENSHOT_TIMEOUT_SECONDS", 0.02)
     monkeypatch.setattr(widget, "CLEANUP_RESERVE_SECONDS", 0.15)
@@ -359,10 +361,13 @@ def test_malformed_state_is_rejected_without_echoing_it(case, info):
     assert "secret-driver-value" not in result.message + str(case.logs)
 
 
-def test_pending_cannot_be_reported_as_passed_and_is_not_retried(case):
+def test_pending_cannot_be_reported_as_passed_and_is_not_retried(case, monkeypatch):
     case.state = "pending"
-    result = _run(case, budget=0.2)
-    assert not result.ok and result.reason == "need_human"
+    monkeypatch.setattr(widget, "WIDGET_RENDER_TIMEOUT_SECONDS", 0.06)
+    result = _run(case, budget=0.5)
+    assert not result.ok and result.reason == "timeout"
+    assert result.data["stage"] == "渲染验证控件"
+    assert not any("已展示" in message or "人工完成" in message for message in case.logs)
     assert case.calls.count("script") == 1 and case.calls.count("navigate") == 1
     assert case.pages[0].callback_reads == 1 and case.pages[0].closed
     assert not any(name in case.calls for name in ("mouse", "drag", "click", "reset"))
@@ -492,7 +497,7 @@ def test_cancel_while_waiting_for_human_disables_callback_before_cleanup(case):
 
         def log(message):
             case.logs.append(message)
-            if "仅等待" in message:
+            if "等待拼图图层" in message:
                 pending.set()
 
         case.ctx.log = log
@@ -572,7 +577,11 @@ context.window.sessionStorage = context.window.localStorage;
 context.window.TencentCaptcha = function(appId, callback, options) {
   constructors.push({appId, options}); callbacks.push(callback);
   if (input.constructorError) throw Error('SENSITIVE-constructor-driver-error');
-  this.show = () => { shown++; if (input.showError) throw Error('SENSITIVE-show-error'); };
+  this.show = () => {
+    shown++;
+    if (input.showError) throw Error('SENSITIVE-show-error');
+    if (input.showCallback) callback(input.showCallback);
+  };
   this.destroy = () => { destroyed++; };
 };
 if (input.missingGlobal) delete context.window.TencentCaptcha;
@@ -678,6 +687,8 @@ def test_real_js_sdk_errors_never_manufacture_disaster_tickets(flag, state):
     assert value["result"]["state"] == state
     assert "ticket" not in value["result"] and "randstr" not in value["result"]
     assert "SENSITIVE" not in json.dumps(value) and not value["messages"]
+    if flag in {"constructorError", "showError"}:
+        assert not any(item["state"] == "pending" for item in value["deliveries"])
 
 
 def test_real_js_stop_rejects_late_callback_and_instance_isolation_rejects_old_callback():
@@ -696,3 +707,262 @@ def test_real_js_never_loads_sdk_on_wrong_initial_page_or_accepts_callback_after
     assert "ticket" not in value["result"] and not value["keys"]
     value = _js_case(missingBinding=True)
     assert not value["scripts"] and not value["constructors"]
+
+
+def _puzzle_board(target=180, *, duplicate=False):
+    import cv2
+    import numpy as np
+
+    image = np.full((190, 330, 3), (80, 150, 230), np.uint8)
+    points = np.array([[8, 13], [18, 13], [18, 8], [25, 4], [32, 8], [32, 13],
+                       [43, 13], [43, 25], [48, 25], [52, 30], [48, 35], [43, 35],
+                       [43, 48], [8, 48]], np.int32)
+    sprite = np.zeros((60, 60, 4), np.uint8)
+    cv2.fillPoly(sprite, [points], (120, 180, 220, 255))
+    cv2.polylines(sprite, [points], True, (245, 245, 245, 255), 2)
+    source = image[50:110, 25:85]
+    alpha = sprite[:, :, 3:4].astype(float) / 255
+    source[:] = (sprite[:, :, :3] * alpha + source * (1 - alpha)).astype(np.uint8)
+    for x in ([target, 250] if duplicate else [target]):
+        cv2.fillPoly(image, [points + [x, 50]], (60, 60, 60))
+        cv2.polylines(image, [points + [x, 50]], True, (180, 180, 180), 1)
+    return cv2.imencode(".png", image)[1].tobytes(), cv2.imencode(".png", sprite)[1].tobytes()
+
+
+@pytest.mark.parametrize("target", [120, 180, 240])
+def test_puzzle_offset_uses_current_alpha_outline_not_fixed_distance(target):
+    image, sprite = _puzzle_board(target)
+    match = widget._puzzle_offset(image, (25, 50, 60, 60), sprite)
+    assert match is not None
+    assert abs(match[0] - (target - 25)) <= 2
+    assert match[1] >= 0.68
+
+
+def test_puzzle_offset_rejects_ambiguous_equal_holes():
+    image, sprite = _puzzle_board(150, duplicate=True)
+    assert widget._puzzle_offset(image, (25, 50, 60, 60), sprite) is None
+
+
+@pytest.mark.parametrize("source", [(-1, 50, 60, 60), (25, -1, 60, 60), (25, 50, 400, 60),
+                                    (25, 50, 5, 5), (25, 150, 60, 60)])
+def test_puzzle_offset_rejects_invalid_source_geometry(source):
+    image, sprite = _puzzle_board()
+    assert widget._puzzle_offset(image, source, sprite) is None
+
+
+def test_puzzle_offset_rejects_malformed_or_missing_image():
+    assert widget._puzzle_offset(b"not-an-image", (0, 0, 60, 60)) is None
+    assert widget._puzzle_offset(b"", (0, 0, 60, 60)) is None
+
+
+def _challenge(fingerprint="current", *, frame=None):
+    return {"fingerprint": fingerprint, "frame": frame,
+            "board": {"x": 100.0, "y": 100.0, "width": 330.0, "height": 190.0},
+            "piece": {"x": 125.0, "y": 150.0, "width": 60.0, "height": 60.0},
+            "handle": {"x": 122.0, "y": 306.0, "width": 60.0, "height": 48.0},
+            "track": {"x": 100.0, "y": 306.0, "width": 330.0, "height": 48.0},
+            "sprite": {"image": 'url("https://turing.captcha.qcloud.com/offline-image")',
+                       "size": "60px 60px", "position": "0px 0px", "width": 60, "height": 60}}
+
+
+@pytest.mark.parametrize("changes", [{"y": -1000000}, {"x": -1}, {"width": float("nan")},
+                                     {"width": 0}, {"x": 799}])
+def test_slider_box_requires_finite_geometry_inside_real_viewport(changes):
+    box = {**_challenge()["board"], **changes}
+    assert not widget._box_valid(box, {"width": 800, "height": 600})
+
+
+def test_slider_snapshot_uses_iframe_global_boxes_and_rejects_hidden_placeholders():
+    challenge = _challenge()
+    frame = SimpleNamespace(evaluate=AsyncMock(return_value={"fingerprint": "current", "sprite": challenge["sprite"]}))
+    selectors = {selector: challenge[name] for name, selector in widget._WIDGET_SELECTORS.items()}
+    frame.locator = Mock(side_effect=lambda selector: SimpleNamespace(
+        first=SimpleNamespace(bounding_box=AsyncMock(return_value=selectors[selector]))))
+    page = SimpleNamespace(frames=[frame], viewport_size={"width": 800, "height": 600})
+    result = asyncio.run(widget._slider_snapshot(page, deadline=time.monotonic() + 1))
+    assert result["frame"] is frame and result["board"] == challenge["board"]
+    selectors[widget._WIDGET_SELECTORS["piece"]] = {**challenge["piece"], "y": -1000000}
+    assert asyncio.run(widget._slider_snapshot(page, deadline=time.monotonic() + 1)) is None
+
+
+@pytest.mark.parametrize("url", ["https://evil.invalid/image", "http://turing.captcha.qcloud.com/image",
+                                  "https://secret@turing.captcha.qcloud.com/image"])
+def test_sprite_download_never_follows_untrusted_url_or_credentials(url):
+    challenge = _challenge()
+    challenge["sprite"]["image"] = f'url("{url}")'
+    get = AsyncMock()
+    page = SimpleNamespace(context=SimpleNamespace(request=SimpleNamespace(get=get)))
+    assert asyncio.run(widget._sprite_image(page, challenge, deadline=time.monotonic() + 1)) is None
+    get.assert_not_awaited()
+
+
+def test_sprite_download_preserves_alpha_and_uses_bounded_browser_request():
+    import cv2
+    import numpy as np
+
+    _, sprite = _puzzle_board()
+    response = SimpleNamespace(ok=True, body=AsyncMock(return_value=sprite), dispose=AsyncMock())
+    get = AsyncMock(return_value=response)
+    page = SimpleNamespace(context=SimpleNamespace(request=SimpleNamespace(get=get)))
+    image = asyncio.run(widget._sprite_image(page, _challenge(), deadline=time.monotonic() + 1))
+    decoded = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    assert decoded.shape == (60, 60, 4) and decoded[0, 0, 3] == 0 and decoded[25, 25, 3] == 255
+    assert 0 < get.await_args.kwargs["timeout"] <= 1000
+    assert get.await_args.kwargs["max_redirects"] == 0
+    response.dispose.assert_awaited_once()
+
+
+def test_rendered_slider_still_requires_official_sdk_success_callback(case, monkeypatch):
+    case.state = "pending"
+    snapshot = AsyncMock(return_value=_challenge())
+    interact = AsyncMock(return_value=True)
+    refresh = AsyncMock()
+    monkeypatch.setattr(widget, "_slider_snapshot", snapshot)
+    monkeypatch.setattr(widget, "_interact_slider", interact)
+    monkeypatch.setattr(widget, "_refresh_slider", refresh)
+    monkeypatch.setattr(widget, "CALLBACK_WAIT_SECONDS", 0.01)
+    result = _run(case, budget=0.15)
+    assert not result.ok and result.reason == "need_human" and not result.data
+    assert interact.await_count == 1 and refresh.await_count <= widget.MAX_SLIDER_ATTEMPTS - 1
+    assert case.pages[0].closed and case.pages[0].callback_reads == 1
+
+
+def test_automatic_slider_success_only_returns_pair_from_validated_binding(case, monkeypatch):
+    case.state = "pending"
+    monkeypatch.setattr(widget, "_slider_snapshot", AsyncMock(return_value=_challenge()))
+
+    async def interact(receiver, ctx, challenge, *, deadline):
+        assert receiver.receive({"page": receiver.page, "frame": receiver.page.main_frame},
+                                {"state": "done", "instance": receiver.instance, "ret": 0,
+                                 "ticket": case.ticket, "randstr": case.randstr})
+        return True
+
+    monkeypatch.setattr(widget, "_interact_slider", interact)
+    result = _run(case)
+    assert result.ok and result.data == {"ticket": case.ticket, "randstr": case.randstr}
+    assert any("控件已可操作" in message for message in case.logs)
+    assert case.pages[0].closed and case.service._published_credentials == {"access_token": "existing-offline-credential"}
+
+
+def test_changed_challenge_is_reidentified_after_bounded_refresh(case, monkeypatch):
+    case.state = "pending"
+    current = {"version": 0}
+    monkeypatch.setattr(widget, "_slider_snapshot", AsyncMock(side_effect=lambda *args, **kwargs: _challenge(str(current["version"]))))
+
+    async def refresh(*args, **kwargs):
+        current["version"] += 1
+
+    async def interact(receiver, ctx, challenge, *, deadline):
+        if current["version"] == 0:
+            return False
+        receiver.receive({"page": receiver.page, "frame": receiver.page.main_frame},
+                         {"state": "done", "instance": receiver.instance, "ret": 0,
+                          "ticket": case.ticket, "randstr": case.randstr})
+        return True
+
+    action = AsyncMock(side_effect=interact)
+    monkeypatch.setattr(widget, "_interact_slider", action)
+    monkeypatch.setattr(widget, "_refresh_slider", refresh)
+    result = _run(case)
+    assert result.ok and action.await_count == 2 and current["version"] == 1
+
+
+def test_stale_challenge_cannot_execute_precomputed_drag(monkeypatch):
+    image, _ = _puzzle_board()
+    target = "https://site.invalid/__checkin_tencent__"
+    page = SimpleNamespace(url=target, screenshot=AsyncMock(return_value=image))
+    receiver = widget._CallbackState(page, instance="one", target=target, app_id="123", deadline=time.monotonic() + 1)
+    receiver.info = {"state": "pending"}
+    monkeypatch.setattr(widget, "_sprite_image", AsyncMock(return_value=None))
+    monkeypatch.setattr(widget, "_puzzle_offset", Mock(return_value=(150.0, 0.95)))
+    monkeypatch.setattr(widget, "_slider_snapshot", AsyncMock(return_value=_challenge("changed")))
+    drag = AsyncMock()
+    monkeypatch.setattr(widget, "_drag_slider", drag)
+    result = asyncio.run(widget._interact_slider(receiver, SimpleNamespace(), _challenge(), deadline=time.monotonic() + 1))
+    assert result is None
+    drag.assert_not_awaited()
+
+
+@pytest.mark.parametrize("distance", [-1, 0, float("nan"), float("inf"), 600])
+def test_drag_outside_real_track_never_presses_mouse(distance):
+    mouse = SimpleNamespace(move=AsyncMock(), down=AsyncMock(), up=AsyncMock())
+    with pytest.raises(ValueError):
+        asyncio.run(widget._drag_slider(SimpleNamespace(mouse=mouse), _challenge(), distance, deadline=time.monotonic() + 1))
+    mouse.move.assert_not_awaited()
+    mouse.down.assert_not_awaited()
+
+
+def test_drag_cancellation_always_releases_pressed_mouse():
+    async def scenario():
+        entered = asyncio.Event()
+        calls = 0
+
+        async def move(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                entered.set()
+                await asyncio.Future()
+
+        mouse = SimpleNamespace(move=AsyncMock(side_effect=move), down=AsyncMock(), up=AsyncMock())
+        task = asyncio.create_task(widget._drag_slider(SimpleNamespace(mouse=mouse), _challenge(), 120, deadline=time.monotonic() + 1))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        mouse.down.assert_awaited_once()
+        mouse.up.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_drag_pressed_operation_timeout_keeps_release_budget():
+    async def scenario():
+        async def stuck():
+            await asyncio.Future()
+
+        mouse = SimpleNamespace(move=AsyncMock(), down=AsyncMock(side_effect=stuck), up=AsyncMock())
+        started = time.monotonic()
+        with pytest.raises(widget._StageTimeout):
+            await widget._drag_slider(SimpleNamespace(mouse=mouse), _challenge(), 120, deadline=started + 0.12)
+        assert time.monotonic() - started < 0.2
+        mouse.up.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("callback,state", [
+    ({"ret": 0, "ticket": "fresh-ticket", "randstr": "fresh-randstr"}, "done"),
+    ({"ret": 0, "ticket": "trerror_invalid", "randstr": "fresh-randstr"}, "sdk_error"),
+])
+def test_synchronous_show_callback_is_never_overwritten_by_pending(callback, state):
+    value = _js_case(showCallback=callback)
+    assert value["ready"]["state"] == state
+    assert not any(item["state"] == "pending" for item in value["deliveries"])
+    assert value["shown"] == 1
+
+
+def test_validated_callback_at_deadline_is_not_lost_by_polling():
+    target = "https://site.invalid/__checkin_tencent__"
+    page = SimpleNamespace(url=target, main_frame=SimpleNamespace(url=target))
+    receiver = widget._CallbackState(page, instance="one", target=target, app_id="123", deadline=time.monotonic() + 10)
+    assert receiver.receive({"page": page, "frame": page.main_frame},
+                            {"state": "done", "instance": "one", "ret": 0, "ticket": "valid", "randstr": "random"})
+    result = asyncio.run(widget._wait_result(receiver, SimpleNamespace(), deadline=time.monotonic() - 1))
+    assert result.ok and result.data == {"ticket": "valid", "randstr": "random"}
+    page.url = "https://evil.invalid/"
+    assert not asyncio.run(widget._wait_result(receiver, SimpleNamespace(), deadline=time.monotonic() - 1)).ok
+
+
+@pytest.mark.parametrize("error", [widget._StageTimeout("读取拼图控件"), RuntimeError("page closed")])
+def test_validated_callback_during_snapshot_is_not_discarded_by_driver_error(case, monkeypatch, error):
+    case.state = "pending"
+
+    async def snapshot(page, **kwargs):
+        page.deliver("done")
+        raise error
+
+    monkeypatch.setattr(widget, "_slider_snapshot", snapshot)
+    result = _run(case)
+    assert result.ok and result.data == {"ticket": case.ticket, "randstr": case.randstr}
+    assert case.pages[0].closed

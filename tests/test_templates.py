@@ -2727,6 +2727,65 @@ def test_newapi_false_verification_flags_do_not_require_captcha(value):
     assert state["captcha_enabled"] is False
 
 
+@pytest.mark.parametrize("value", [True, 1, "true", "1"])
+def test_newapi_first_payment_gate_precedes_code_and_captcha(monkeypatch, value):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from templates.builtin import newapi
+
+    ctx = SimpleNamespace(
+        http=SimpleNamespace(get=Mock(return_value={"success": True, "data": {
+            "enabled": True, "payment_required": value, "code_required": True,
+            "captcha_enabled": True, "stats": {"checked_in_today": False},
+        }}), request=Mock()),
+        args={"checkin_code": "unused-code"}, solve=AsyncMock(), log=Mock(),
+    )
+    verification = AsyncMock()
+    monkeypatch.setattr(newapi, "_verified_checkin", verification)
+    result = asyncio.run(newapi.run(ctx))
+    assert result.verdict is Verdict.FAILED and result.reason == "payment_required"
+    assert result.display.label == "需首次付款" and "首次付款" in result.message
+    assert result.data == {"source": "http_api", "payment_required": True}
+    ctx.http.get.assert_called_once_with("/api/user/checkin")
+    ctx.http.request.assert_not_called()
+    ctx.solve.assert_not_awaited()
+    verification.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", [False, 0, "false", "0", None, "unknown", {}, []])
+def test_newapi_false_or_unknown_payment_flag_does_not_block_verification(monkeypatch, value):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from templates.builtin import newapi
+
+    ctx = SimpleNamespace(http=SimpleNamespace(get=Mock(return_value={
+        "checked_in_today": False, "payment_required": value,
+    })))
+    completed = newapi.success("签到成功")
+    verification = AsyncMock(return_value=completed)
+    monkeypatch.setattr(newapi, "_verified_checkin", verification)
+    assert asyncio.run(newapi.run(ctx)) is completed
+    verification.assert_awaited_once()
+    assert verification.await_args.args[1]["payment_required"] is False
+
+
+def test_newapi_already_checked_in_takes_priority_over_payment_gate(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from templates.builtin import newapi
+
+    ctx = SimpleNamespace(http=SimpleNamespace(get=Mock(return_value={
+        "payment_required": True, "stats": {"checked_in_today": True},
+    }), request=Mock()))
+    verification = AsyncMock()
+    monkeypatch.setattr(newapi, "_verified_checkin", verification)
+    monkeypatch.setattr(newapi, "_read_quota", AsyncMock(return_value=0))
+    result = asyncio.run(newapi.run(ctx))
+    assert result.verdict is Verdict.ALREADY_DONE
+    ctx.http.request.assert_not_called()
+    verification.assert_not_awaited()
+
+
 @pytest.mark.parametrize("module_name", ["newapi", "sub2api"])
 @pytest.mark.parametrize("value", [False, 0, "false", "0"])
 def test_builtin_false_already_flag_keeps_new_reward_success(module_name, value):

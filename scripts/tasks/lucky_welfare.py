@@ -890,9 +890,15 @@ async def _goto_fuli(ctx: Any, page: Any) -> None:
             raise TaskError(f"{SITE_LABEL}页面验证预算已耗尽", reason="timeout")
         return seconds
 
-    await page.goto(
+    response = await page.goto(
         FULI_ORIGIN + "/", wait_until="domcontentloaded", timeout=max(1, int(remaining() * 1000)),
     )
+    status = getattr(response, "status", None)
+    if type(status) is int and guard.cloudflare_origin_error("", status=status):
+        raise TransientError(
+            f"{SITE_LABEL}源站连接异常（HTTP {status}），请等待站点恢复；无需完成人机验证。",
+            status=status, data={"stage": "site_navigation", "origin_error": True},
+        )
     # 导航可能已耗掉大部分预算；验证不能另起完整计时，更不能占用保存登录态的收尾时间。
     result = await bypass.TurnstileBypass(log=getattr(ctx, "log", None)).solve_result(
         page, mode="page_access", timeout=remaining(), deadline=deadline,

@@ -1,4 +1,4 @@
-"""腾讯官方 SDK：只等待无感放行或人工操作，不代做验证码挑战。
+"""腾讯官方 SDK：等待真实控件、操作拼图，并以本次官方回调为唯一票据来源。
 
 仅在 BrowserService 的同源固定空白页加载 TJCaptcha.js。Camoufox 的 evaluate
 可能处于隔离世界，因此用本次唯一 expose_binding 把主世界回调送进内存；票据
@@ -108,9 +108,12 @@ _BOOTSTRAP_JS = r"""
     if (!current()) return;
     if (typeof window.TencentCaptcha !== 'function') { emit('sdk_missing'); return; }
     try {
-      emit('pending');
       captcha = new window.TencentCaptcha(String(APP_ID), callback, {userLanguage: 'zh-cn', bizState: ID});
-      if (current() && state === 'pending') captcha.show();
+      if (current() && state === 'sdk_loading') {
+        captcha.show();
+        // show() 可能同步回调；不能用 pending 覆盖成功或 SDK 错误。
+        if (current() && state === 'sdk_loading') emit('pending');
+      }
     } catch (_) { emit('sdk_error'); }
   };
   script.onerror = () => { if (current()) emit('sdk_load_error'); };
@@ -231,7 +234,7 @@ _STATE_FAILURES = {
     "sdk_error": ("network_error", "腾讯验证码 SDK 报错或返回容灾票据，未视为通过"),
     "sdk_missing": ("unavailable", "腾讯官方验证码 SDK 未提供构造器"),
     "cancelled": ("cancelled", "用户关闭了腾讯验证码"),
-    "verification_failed": ("need_human", "腾讯验证码未通过，请在有头浏览器中人工完成验证"),
+    "verification_failed": ("need_human", "腾讯验证码未获官方验证通过，未提交签到"),
     "invalid_result": ("invalid_result", "腾讯验证码未返回有效票据和随机串"),
     "appid_mismatch": ("invalid_app_id", "腾讯验证码回调的 App ID 与本次请求不符"),
     "instance_mismatch": ("invalid_result", "腾讯验证码回调不属于本次实例"),
@@ -304,28 +307,368 @@ class _CallbackState:
         self.info = {"state": "closed"}
 
 
+_SLIDER_JS = r"""() => {
+  const root = document.querySelector('#tCaptchaDyMainWrap.tencent-captcha-dy__slider-type-wrap');
+  const visible = e => {
+    if (!e) return false;
+    const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+    return r.width > 1 && r.height > 1 && r.x >= 0 && r.y >= 0
+      && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1
+      && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  };
+  if (!visible(root)) return null;
+  const board = root.querySelector('.tencent-captcha-dy__image-area');
+  const background = root.querySelector('.tencent-captcha-dy__verify-bg-img');
+  const pieces = [...root.querySelectorAll('.tencent-captcha-dy__fg-item')].filter(visible);
+  const handle = root.querySelector('.tencent-captcha-dy__slider-block--normal');
+  const track = root.querySelector('.tencent-captcha-dy__verify-slider-area');
+  const loading = root.querySelector('.tencent-captcha-dy__verify-status-img--loading');
+  if (![board, handle, track].every(visible) || !background || pieces.length !== 1 || visible(loading)) return null;
+  const bg = getComputedStyle(background), fg = getComputedStyle(pieces[0]);
+  if (bg.backgroundImage === 'none' || fg.backgroundImage === 'none') return null;
+  const r = pieces[0].getBoundingClientRect();
+  return {
+    fingerprint: JSON.stringify([bg.backgroundImage, fg.backgroundImage, fg.backgroundPosition, fg.backgroundSize]),
+    sprite: {image: fg.backgroundImage, size: fg.backgroundSize, position: fg.backgroundPosition,
+             width: r.width, height: r.height}
+  };
+}"""
+_VIEWPORT_JS = "() => ({width: innerWidth, height: innerHeight})"
+_WIDGET_PREFIX = "#tCaptchaDyMainWrap "
+_WIDGET_SELECTORS = {
+    "board": _WIDGET_PREFIX + ".tencent-captcha-dy__image-area",
+    "piece": _WIDGET_PREFIX + ".tencent-captcha-dy__fg-item",
+    "handle": _WIDGET_PREFIX + ".tencent-captcha-dy__slider-block--normal",
+    "track": _WIDGET_PREFIX + ".tencent-captcha-dy__verify-slider-area",
+}
+_REFRESH_SELECTOR = _WIDGET_PREFIX + ".tencent-captcha-dy__footer-icon--refresh"
+WIDGET_RENDER_TIMEOUT_SECONDS = 35.0
+MAX_SLIDER_ATTEMPTS = 3
+CALLBACK_WAIT_SECONDS = 8.0
+DRAG_STEPS = 24
+DRAG_INTERVAL_SECONDS = 0.02
+
+
+def _box_valid(box: Any, viewport: dict[str, Any]) -> bool:
+    if not isinstance(box, dict) or not isinstance(viewport, dict):
+        return False
+    values = [box.get(key) for key in ("x", "y", "width", "height")]
+    if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+        return False
+    x, y, width, height = values
+    vw, vh = viewport.get("width", 0), viewport.get("height", 0)
+    return (type(vw) in (int, float) and type(vh) in (int, float)
+            and min(width, height) > 1 and max(width, height) <= 4096 and x >= 0 and y >= 0
+            and x + width <= vw + 1 and y + height <= vh + 1)
+
+
+async def _slider_snapshot(page: Any, *, deadline: float) -> dict[str, Any] | None:
+    """只读 DOM 判定真实就绪；Playwright 的 bounding_box 同时支持 iframe 全局坐标。"""
+    snapshot_deadline = min(deadline, time.monotonic() + RPC_TIMEOUT_SECONDS)
+    for frame in getattr(page, "frames", ()):
+        if not callable(getattr(frame, "evaluate", None)) or not callable(getattr(frame, "locator", None)):
+            continue
+        try:
+            info = await _within(lambda: frame.evaluate(_SLIDER_JS), snapshot_deadline, "读取拼图控件")
+            if not isinstance(info, dict) or not info.get("fingerprint") or not isinstance(info.get("sprite"), dict):
+                continue
+            viewport = getattr(page, "viewport_size", None)
+            if not isinstance(viewport, dict):
+                viewport = await _within(lambda: page.evaluate(_VIEWPORT_JS), snapshot_deadline, "读取验证视口")
+            boxes = {}
+            for name, selector in _WIDGET_SELECTORS.items():
+                locator = frame.locator(selector).first
+                box = await _within(locator.bounding_box, snapshot_deadline, "读取拼图坐标")
+                if not _box_valid(box, viewport):
+                    break
+                boxes[name] = box
+            if len(boxes) != len(_WIDGET_SELECTORS):
+                continue
+            board, piece = boxes["board"], boxes["piece"]
+            if (piece["x"] < board["x"] - 1 or piece["y"] < board["y"] - 1
+                    or piece["x"] + piece["width"] > board["x"] + board["width"] + 1
+                    or piece["y"] + piece["height"] > board["y"] + board["height"] + 1):
+                continue
+            return {**info, **boxes, "frame": frame}
+        except _StageTimeout:
+            raise
+        except Exception:
+            # SDK 切题会销毁旧 DOM；下一次重新取样，不继续使用过期坐标。
+            continue
+    return None
+
+
+async def _sprite_image(page: Any, challenge: dict[str, Any], *, deadline: float) -> bytes | None:
+    """使用同一浏览器代理取已展示的透明 sprite；URL/图像只留在本次内存。"""
+    import cv2
+    import numpy as np
+
+    response = None
+    try:
+        sprite = challenge["sprite"]
+        image = re.fullmatch(r"url\((?:\"([^\"]+)\"|'([^']+)'|([^)]*))\)", sprite["image"])
+        size = re.fullmatch(r"([0-9.]+)px\s+([0-9.]+)px", sprite["size"])
+        position = re.fullmatch(r"(-?[0-9.]+)px\s+(-?[0-9.]+)px", sprite["position"])
+        if not image or not size or not position:
+            return None
+        url = next(value for value in image.groups() if value is not None).strip()
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or parsed.hostname not in {"turing.captcha.qcloud.com", "turing.captcha.gtimg.com"}
+                or parsed.port not in (None, 443)):
+            return None
+        request = getattr(getattr(page, "context", None), "request", None)
+        if not callable(getattr(request, "get", None)):
+            return None
+        response = await _within(lambda: request.get(
+            url, timeout=max(1, int(min(RPC_TIMEOUT_SECONDS, deadline - time.monotonic()) * 1000)), max_redirects=0,
+        ), deadline, "读取拼图图层", RPC_TIMEOUT_SECONDS)
+        if not response.ok:
+            return None
+        body = await _within(response.body, deadline, "读取拼图图层", RPC_TIMEOUT_SECONDS)
+        if not isinstance(body, bytes) or len(body) > 4 * 1024 * 1024:
+            return None
+        pixels = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        if pixels is None or pixels.ndim != 3 or pixels.shape[2] != 4 or max(pixels.shape[:2]) > 4096:
+            return None
+        width, height = float(sprite["width"]), float(sprite["height"])
+        size_x, size_y = map(float, size.groups())
+        pos_x, pos_y = map(float, position.groups())
+        if not all(math.isfinite(value) for value in (width, height, size_x, size_y, pos_x, pos_y)):
+            return None
+        if min(width, height, size_x, size_y) <= 1 or max(width, height, size_x, size_y) > 2048:
+            return None
+        transform = np.array([[size_x / pixels.shape[1], 0, pos_x],
+                              [0, size_y / pixels.shape[0], pos_y]], dtype=np.float32)
+        cropped = cv2.warpAffine(pixels, transform, (round(width), round(height)),
+                                 flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        return cv2.imencode(".png", cropped)[1].tobytes()
+    except _StageTimeout:
+        if time.monotonic() >= deadline:
+            raise
+        return None
+    except Exception:
+        return None
+    finally:
+        dispose = getattr(response, "dispose", None)
+        if callable(dispose):
+            try:
+                await _within(dispose, deadline, "释放拼图图层", min(0.2, RPC_TIMEOUT_SECONDS))
+            except Exception:
+                pass
+
+
+def _same_challenge(before: dict[str, Any], after: dict[str, Any] | None) -> bool:
+    if after is None or before.get("frame") is not after.get("frame") or before["fingerprint"] != after["fingerprint"]:
+        return False
+    return all(abs(before[name][key] - after[name][key]) <= 1
+               for name in _WIDGET_SELECTORS for key in ("x", "y", "width", "height"))
+
+
+async def _drag_slider(page: Any, challenge: dict[str, Any], distance: float, *, deadline: float) -> None:
+    handle, track = challenge["handle"], challenge["track"]
+    x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+    if not math.isfinite(distance) or distance < 8 or x + distance > track["x"] + track["width"] - handle["width"] / 2:
+        raise ValueError("拼图位移超出真实轨道")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _StageTimeout("操作拼图滑块")
+    movement_deadline = deadline - min(0.3, remaining * 2 / 3)
+    await _within(lambda: page.mouse.move(x, y), movement_deadline, "定位拼图滑块", RPC_TIMEOUT_SECONDS)
+    try:
+        await _within(page.mouse.down, movement_deadline, "按住拼图滑块", RPC_TIMEOUT_SECONDS)
+        for step in range(1, DRAG_STEPS + 1):
+            progress = step / DRAG_STEPS
+            eased = (1 - math.cos(math.pi * progress)) / 2
+            await _within(lambda: page.mouse.move(x + distance * eased, y + math.sin(math.pi * progress)),
+                          movement_deadline, "拖动拼图滑块", RPC_TIMEOUT_SECONDS)
+            await asyncio.sleep(min(DRAG_INTERVAL_SECONDS, max(0.0, movement_deadline - time.monotonic())))
+    finally:
+        # 移动/按下超时或任务取消也释放；移动阶段预留了释放预算。
+        try:
+            await _within(page.mouse.up, deadline, "释放拼图滑块", min(0.3, RPC_TIMEOUT_SECONDS))
+        except Exception:
+            pass
+
+
+def _puzzle_offset(
+    image: bytes, source: tuple[int, int, int, int], sprite: bytes | None = None,
+) -> tuple[float, float] | None:
+    """匹配本题拼图片的透明外轮廓；只返回可信水平位移，不猜固定距离。"""
+    import cv2
+    import numpy as np
+
+    if not isinstance(image, bytes) or not image or len(image) > 4 * 1024 * 1024:
+        return None
+    board = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if board is None or max(board.shape[:2]) > 2048:
+        return None
+    height, width = board.shape[:2]
+    x, y, w, h = source
+    if min(w, h) < 12 or x < 0 or y < 0 or x + w > width or y + h > height or w >= width / 2:
+        return None
+    gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 50, 130)
+    if sprite:
+        piece = cv2.imdecode(np.frombuffer(sprite, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        if piece is None or piece.ndim != 3 or piece.shape[2] != 4 or max(piece.shape[:2]) > 2048:
+            return None
+        alpha = cv2.resize(piece[:, :, 3], (w, h), interpolation=cv2.INTER_LINEAR)
+        contours, _ = cv2.findContours((alpha > 127).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    else:
+        # 无透明图层时仍可识别清晰的闭合轮廓；不能把背景纹理当作拼图片。
+        contours, _ = cv2.findContours(edges[y:y + h, x:x + w], cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    contours = [contour for contour in contours if 0.15 * w * h < cv2.contourArea(contour) < 0.94 * w * h]
+    if not contours:
+        return None
+    outline = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(outline, [max(contours, key=cv2.contourArea)], -1, 1, 1)
+    count = int(outline.sum())
+    if count < 30:
+        return None
+    left = x + max(8, w // 2)
+    top, bottom = max(0, y - 3), min(height, y + h + 3)
+    if width - left < w or bottom - top < h:
+        return None
+    # 源轮廓和暗色缺口的描边/抗锯齿不同，允许两个像素的边缘误差。
+    tolerant = cv2.dilate(edges, np.ones((5, 5), dtype=np.uint8)).astype(np.float32) / 255
+    scores = cv2.matchTemplate(tolerant[top:bottom, left:], outline.astype(np.float32), cv2.TM_CCORR) / count
+    _, confidence, _, point = cv2.minMaxLoc(scores)
+    if not math.isfinite(confidence) or confidence < 0.68:
+        return None
+    competing = scores.copy()
+    radius = max(6, w // 4)
+    competing[:, max(0, point[0] - radius):point[0] + radius + 1] = -1
+    if float(competing.max()) > confidence - 0.08:
+        return None
+    # 平顶最高分使用中心，避免 minMaxLoc 总是选择最左像素带来固定偏差。
+    best = np.argwhere(scores >= confidence - 1e-6)
+    target_x = float(np.median(best[:, 1]))
+    return float(left + target_x - x), min(1.0, float(confidence))
+
+
+async def _interact_slider(
+    receiver: _CallbackState, ctx: Any, challenge: dict[str, Any], *, deadline: float,
+) -> bool | None:
+    import cv2
+    import numpy as np
+
+    page = receiver.page
+    if not receiver.accepting or receiver.info["state"] != "pending" or page.url != receiver.target:
+        return None
+    sprite = await _sprite_image(page, challenge, deadline=deadline)
+    image = await _within(lambda: page.screenshot(clip=challenge["board"], type="png"),
+                          deadline, "采集拼图题面", RPC_TIMEOUT_SECONDS)
+    pixels = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if pixels is None:
+        return False
+    board, piece = challenge["board"], challenge["piece"]
+    scale_x, scale_y = pixels.shape[1] / board["width"], pixels.shape[0] / board["height"]
+    source = (round((piece["x"] - board["x"]) * scale_x), round((piece["y"] - board["y"]) * scale_y),
+              round(piece["width"] * scale_x), round(piece["height"] * scale_y))
+    match = _puzzle_offset(image, source, sprite)
+    if match is None:
+        _log(ctx, "腾讯拼图轮廓置信度不足，不使用猜测位移")
+        return False
+    current = await _slider_snapshot(page, deadline=deadline)
+    if (not receiver.accepting or receiver.info["state"] != "pending" or page.url != receiver.target
+            or not _same_challenge(challenge, current)):
+        return None
+    distance, confidence = match[0] / scale_x, match[1]
+    try:
+        await _drag_slider(page, challenge, distance, deadline=deadline)
+    except ValueError:
+        _log(ctx, "腾讯拼图识别位移超出实际轨道，不执行拖动")
+        return False
+    _log(ctx, f"腾讯拼图已拖动 {distance:.1f}px（轮廓置信度 {confidence:.2f}），等待官方成功回调")
+    return True
+
+
+async def _refresh_slider(receiver: _CallbackState, challenge: dict[str, Any], *, deadline: float) -> None:
+    if not receiver.accepting or receiver.info["state"] != "pending" or receiver.page.url != receiver.target:
+        return
+    try:
+        await _within(lambda: challenge["frame"].locator(_REFRESH_SELECTOR).first.click(
+            timeout=max(1, int(min(RPC_TIMEOUT_SECONDS, deadline - time.monotonic()) * 1000)),
+        ), deadline, "刷新拼图题面", RPC_TIMEOUT_SECONDS)
+    except _StageTimeout:
+        raise
+    except Exception:
+        pass  # SDK 成功/切题可能恰好销毁刷新按钮；下轮只以回调和新题面为准。
+
+
+def _callback_result(receiver: _CallbackState, attempts: int) -> SolveResult | None:
+    """只读已在期限内通过来源/实例校验的回调；截止点不能抹掉已到达的结果。"""
+    if receiver.page.url != receiver.target:
+        reason, message = _STATE_FAILURES["source_mismatch"]
+        return SolveResult.failure(reason, message, attempts=max(1, attempts))
+    info = receiver.info
+    if info["state"] == "done":
+        return SolveResult.solved("", attempts=max(1, attempts), data={"ticket": info["ticket"], "randstr": info["randstr"]})
+    if info["state"] in _STATE_FAILURES:
+        reason, message = _STATE_FAILURES[info["state"]]
+        return SolveResult.failure(reason, message, attempts=max(1, attempts))
+    return None
+
+
 async def _wait_result(receiver: _CallbackState, ctx: Any, *, deadline: float) -> SolveResult:
     load_deadline = min(deadline, time.monotonic() + SDK_LOAD_TIMEOUT_SECONDS)
-    pending = False
-    while time.monotonic() < deadline:
-        if receiver.page.url != receiver.target:
-            reason, message = _STATE_FAILURES["source_mismatch"]
-            return SolveResult.failure(reason, message, attempts=1)
-        info = receiver.info
-        state = info["state"]
-        if state == "done":
-            return SolveResult.solved("", attempts=1, data={"ticket": info["ticket"], "randstr": info["randstr"]})
-        if state in _STATE_FAILURES:
-            reason, message = _STATE_FAILURES[state]
-            return SolveResult.failure(reason, message, attempts=1)
-        if state == "pending" and not pending:
-            pending = True
-            _log(ctx, "腾讯官方验证码已展示，仅等待无感放行或人工完成；不自动拖动或识图")
+    render_deadline = None
+    ready = False
+    seen: set[str] = set()
+    attempts = refreshes = 0
+    last_action = 0.0
+    while True:
+        completed = _callback_result(receiver, attempts)
+        if completed is not None:
+            return completed
+        if time.monotonic() >= deadline:
+            break
+        state = receiver.info["state"]
         if state == "sdk_loading" and time.monotonic() >= load_deadline:
             raise _StageTimeout("加载官方 SDK")
+        if state == "pending":
+            if render_deadline is None:
+                render_deadline = min(deadline, time.monotonic() + WIDGET_RENDER_TIMEOUT_SECONDS)
+                _log(ctx, "腾讯官方 SDK 已启动，等待拼图图层和滑块真正就绪")
+            try:
+                challenge = await _slider_snapshot(receiver.page, deadline=deadline)
+                completed = _callback_result(receiver, attempts)
+                if completed is not None:
+                    return completed
+                if challenge is not None:
+                    if not ready:
+                        ready = True
+                        _log(ctx, "腾讯拼图控件已可操作，开始本轮有界识别和拖动")
+                    fingerprint = challenge["fingerprint"]
+                    if fingerprint not in seen:
+                        if attempts >= MAX_SLIDER_ATTEMPTS:
+                            break
+                        interacted = await _interact_slider(receiver, ctx, challenge, deadline=deadline)
+                        if interacted is not None:
+                            seen.add(fingerprint)
+                            attempts += 1
+                            last_action = time.monotonic()
+                            if not interacted and refreshes < MAX_SLIDER_ATTEMPTS - 1:
+                                await _refresh_slider(receiver, challenge, deadline=deadline)
+                                refreshes += 1
+                    elif time.monotonic() - last_action >= CALLBACK_WAIT_SECONDS and refreshes < MAX_SLIDER_ATTEMPTS - 1:
+                        # SDK 未放行时只换新题，不对同一题重复盲拖，也不重放任何票据。
+                        await _refresh_slider(receiver, challenge, deadline=deadline)
+                        refreshes += 1
+                        last_action = time.monotonic()
+                elif not ready and time.monotonic() >= render_deadline:
+                    raise _StageTimeout("渲染验证控件")
+            except Exception:
+                completed = _callback_result(receiver, attempts)
+                if completed is not None:
+                    return completed
+                raise
         await asyncio.sleep(min(POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
-    if pending:
-        return SolveResult.failure("need_human", "腾讯验证码尚未完成人工验证，已在预算内停止", attempts=1)
+    if render_deadline is not None:
+        if not ready:
+            raise _StageTimeout("渲染验证控件")
+        return SolveResult.failure("need_human", "腾讯拼图在本轮预算内未获官方成功回调，未提交签到", attempts=max(1, attempts))
     raise _StageTimeout("等待验证回调")
 
 
@@ -426,7 +769,7 @@ class TencentCaptchaSolver:
         stage = "启动浏览器"
         attempts = 0
         host_ready = False
-        _log(ctx, f"腾讯验证码总预算 {seconds:g}s（含启动、SDK、人工等待、截图和收尾）")
+        _log(ctx, f"腾讯验证码总预算 {seconds:g}s（含启动、SDK、控件识别、拖动、截图和收尾）")
         try:
             manager = browser.lease(reason="tencent")
             lease = await _within(manager.__aenter__, work_deadline, stage)

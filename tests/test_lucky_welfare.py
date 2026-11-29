@@ -145,6 +145,45 @@ def test_page_access_exhausted_budget_never_starts_challenge(monkeypatch, clock_
     solve.assert_not_awaited()
 
 
+@pytest.mark.parametrize("status", [520, 521, 522, 523, 524, 525, 526, 530])
+def test_browser_origin_error_stops_before_challenge_or_oauth(monkeypatch, status):
+    page = SimpleNamespace(
+        goto=AsyncMock(return_value=SimpleNamespace(status=status)),
+        reload=AsyncMock(), url=lucky.FULI_ORIGIN,
+    )
+    solve = AsyncMock()
+    oauth = AsyncMock()
+    self_probe = AsyncMock()
+    monkeypatch.setattr(lucky.bypass.TurnstileBypass, "solve_result", solve)
+    monkeypatch.setattr(lucky, "_oauth_login_page", oauth)
+    monkeypatch.setattr(lucky, "_browser_self", self_probe)
+
+    with pytest.raises(TransientError) as caught:
+        asyncio.run(lucky._browser_session(_ctx(), SimpleNamespace(), page, allow_oauth=True))
+
+    assert caught.value.reason == "network_error"
+    assert caught.value.status == status
+    assert caught.value.data == {"stage": "site_navigation", "origin_error": True}
+    solve.assert_not_awaited()
+    oauth.assert_not_awaited()
+    self_probe.assert_not_awaited()
+    page.reload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", [200, 403, 503])
+def test_browser_challenge_status_still_checks_verification(monkeypatch, status):
+    from solvers.registry import SolveResult
+
+    page = SimpleNamespace(goto=AsyncMock(return_value=SimpleNamespace(status=status)))
+    solve = AsyncMock(return_value=SolveResult(False, reason="pending"))
+    monkeypatch.setattr(lucky.bypass.TurnstileBypass, "solve_result", solve)
+
+    with pytest.raises(VerificationRequired):
+        asyncio.run(lucky._goto_fuli(_ctx(), page))
+
+    solve.assert_awaited_once()
+
+
 def test_pending_cf_stops_lucky_before_cookie_reload_or_oauth(monkeypatch):
     from solvers.registry import SolveResult
     page = SimpleNamespace(goto=AsyncMock(), reload=AsyncMock(), url=lucky.FULI_ORIGIN)

@@ -288,3 +288,24 @@ def test_explicit_tencent_config_requires_browser_in_ci(monkeypatch, capsys):
     monkeypatch.setattr(capabilities, "required_by", lambda _manifest: frozenset())
     cli._requires(document, "browser", oauth_renew_hours=0)
     assert capsys.readouterr().out.strip() == "true"
+
+
+@pytest.mark.parametrize("stage", ["加载官方 SDK", "渲染验证控件", "拖动拼图滑块"])
+def test_solver_stage_is_preserved_without_sending_any_checkin(stage):
+    ctx = context(result=SolveResult.failure("timeout", "private " + TICKET,
+                                             data={"stage": stage, "ticket": TICKET}))
+    with pytest.raises(VerificationRequired) as caught:
+        run(ctx)
+    assert caught.value.data["solver_stage"] == stage and stage in caught.value.message
+    assert TICKET not in str(caught.value) + str(caught.value.data)
+    assert "请在浏览器" not in caught.value.message
+    ctx.http.request.assert_not_called()
+
+
+def test_unknown_solver_stage_never_leaks_driver_values():
+    ctx = context(result=SolveResult.failure("timeout", TICKET, data={"stage": TICKET}))
+    with pytest.raises(VerificationRequired) as caught:
+        run(ctx)
+    assert "solver_stage" not in caught.value.data
+    assert TICKET not in str(caught.value) + str(caught.value.data)
+    ctx.http.request.assert_not_called()

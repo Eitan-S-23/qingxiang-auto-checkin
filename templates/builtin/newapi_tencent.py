@@ -107,9 +107,24 @@ async def checkin(ctx: Any, options: dict[str, Any]) -> dict[str, Any]:
     if not result.ok:
         # 不传播解算器 data，其中可能有不完整的瞬时票据。
         network = result.reason in {"network_error", "transport_error"}
-        message = "腾讯验证码网络请求未完成。" if network else "腾讯验证码未完成，请在浏览器完成验证后重试。"
+        stage = result.data.get("stage")
+        safe_stage = stage if isinstance(stage, str) and stage in {
+            "加载官方 SDK", "渲染验证控件", "读取拼图控件", "读取拼图坐标", "读取拼图图层",
+            "采集拼图题面", "定位拼图滑块", "按住拼图滑块", "拖动拼图滑块", "释放拼图滑块", "刷新拼图题面",
+        } else ""
+        messages = {
+            "need_human": "腾讯拼图在有限尝试内未通过官方验证，未提交签到。",
+            "cancelled": "腾讯验证码已取消，未提交签到。",
+            "unavailable": "腾讯验证码浏览器或 SDK 不可用，未提交签到。",
+            "invalid_result": "腾讯官方回调未返回有效票据，未提交签到。",
+            "timeout": f"腾讯验证码阶段「{safe_stage}」超时，未提交签到。" if safe_stage else "腾讯验证码处理超时，未提交签到。",
+        }
+        message = "腾讯验证码网络请求未完成。" if network else messages.get(result.reason, "腾讯验证码未完成，未提交签到。")
+        data = {"verification_mode": "tencent", "stage": "sdk"}
+        if safe_stage:
+            data["solver_stage"] = safe_stage
         error = TransientError if network else VerificationRequired
-        raise error(message, data={"verification_mode": "tencent", "stage": "sdk"}, evidence=result.evidence)
+        raise error(message, data=data, evidence=result.evidence)
     ticket = _field(result.data.get("ticket"), 8192)
     randstr = _field(result.data.get("randstr"), 1024)
     if not ticket or not randstr or ticket.lower().startswith("trerror_"):

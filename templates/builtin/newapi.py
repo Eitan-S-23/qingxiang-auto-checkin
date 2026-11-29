@@ -196,6 +196,7 @@ async def fetch_state(ctx: Any) -> dict[str, Any]:
     state["checked_in_today"] = checked
     state["code_required"] = _flag(data.get("code_required")) is True
     state["captcha_enabled"] = _flag(data.get("captcha_enabled")) is True
+    state["payment_required"] = _flag(data.get("payment_required")) is True
     state["raw"] = data
     return state
 
@@ -226,6 +227,12 @@ async def run(ctx: Any) -> Outcome:
         return already_done("今日已签到。", data={"source": "http_api"}).with_display(
             _display(await _read_quota(ctx))
         )
+
+    if state.get("payment_required"):
+        return failed(
+            "本站要求完成首次付款后才能领取签到奖励；当前账号尚未满足该条件。",
+            reason="payment_required", data={"source": "http_api", "payment_required": True},
+        ).with_display(DisplaySpec(label="需首次付款"))
 
     # 每日口令不是验证码：站点只发布在站外，程序拿不到。裸提交必被拒（实测星芽回
     # 「签到验证码不正确」），所以要么用配置的口令，要么直接给出可操作结论。
