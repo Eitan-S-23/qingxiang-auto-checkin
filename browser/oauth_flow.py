@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from config.settings import Timeouts
+from net.esa import challenge_kind
 
 from . import bypass, oauth_providers, popups
 from .runtime_loop import LogFn, fetch_json_in_page, is_driver_closed_error, is_network_transport_error, noop
@@ -913,6 +914,9 @@ def _mark_oauth_timeout(
 ) -> dict[str, Any]:
     stage = result.get("stage", "authorization")
     result.update(error="oauth_timeout", timeout_stage=stage, timeout_kind=kind, landed_back=False)
+    waf_diagnostics = result.get("waf_diagnostics")
+    if isinstance(waf_diagnostics, dict) and result.get("waf_challenge"):
+        waf_diagnostics["reason"] = "deadline_exceeded"
     diagnostics = result.get("cf_diagnostics")
     if isinstance(diagnostics, dict) and result.get("cf_pending"):
         diagnostics.update(timeout_stage=stage, reason="deadline_exceeded")
@@ -925,6 +929,43 @@ def _mark_oauth_timeout(
         f"popup={bool(result.get('popup'))}；剩余秒={result.get('remaining_seconds', 0):.1f}），"
         "停止等待并保留原登录态")
     return result
+
+
+async def _solve_oauth_waf(
+    page: Any, base_url: str, result: dict[str, Any], stage: str, deadline: float | None, log: LogFn,
+) -> bool:
+    """站点挑战未放行时停止本条授权链，保留独立于封锁/登录过期的诊断。"""
+    if waf_is_blocked(page):
+        result.update(waf_blocked=True, landed_back=False, stage=stage)
+        return False
+    if not await is_waf_html(page):
+        return True
+    diagnostics = {"stage": stage, "kind": "unknown", "reason": "challenge_unresolved"}
+    result.update(stage=stage, waf_challenge=True, landed_back=False, waf_diagnostics=diagnostics)
+    try:
+        kind = challenge_kind(await page.content())
+        if kind in {"acw", "slider", "cloudflare", "html"}:
+            diagnostics["kind"] = kind
+    except Exception as exc:
+        if is_driver_closed_error(exc):
+            raise
+    try:
+        passed = await solve_waf(page, base_url, log, rounds=2, deadline=deadline)
+        if passed and not await is_waf_html(page):
+            result.pop("waf_challenge", None)
+            result.pop("waf_diagnostics", None)
+            return True
+    except TimeoutError:
+        diagnostics["reason"] = "deadline_exceeded"
+    except Exception as exc:
+        if is_driver_closed_error(exc):
+            raise
+        diagnostics["reason"] = "solver_failed"
+    if waf_is_blocked(page):
+        result.pop("waf_challenge", None)
+        result["waf_blocked"] = True
+    log(f"站点 WAF 挑战尚未通过（阶段：{stage}；类别：{diagnostics['kind']}），停止后续 OAuth 操作")
+    return False
 
 
 async def _solve_oauth_cf(
@@ -1519,6 +1560,7 @@ async def click_site_oauth_entry(
     """通过站点登录/注册界面触发一条新授权链。"""
     log = _oauth_log(log)
     selectors = site_oauth_selectors(provider)
+    diagnostics_result = result if result is not None else {}
 
     async def _first_visible(selectors_to_try: list[str]) -> tuple[str, Any]:
         for selector in selectors_to_try:
@@ -1558,6 +1600,8 @@ async def click_site_oauth_entry(
             await wait_frontend_oauth_status(page, provider, log, deadline=deadline)
             if attempt is not None and attempt.chain_started:
                 return attempt.active_page(page)
+        if not await _solve_oauth_waf(page, base_url, diagnostics_result, "site_entry_waf", deadline, log):
+            return None
         log(f"点击站点前端 OAuth 登录入口：{selector}")
         return await maybe_click_with_popup(
             page, locator, log, error_collector, base_url, deadline=deadline, attempt=attempt,
@@ -1589,12 +1633,18 @@ async def click_site_oauth_entry(
                 await _oauth_sleep(1.2, deadline)
                 if page.url != before_url:
                     log("站点登录/注册页已切换")
+                if not await _solve_oauth_waf(page, base_url, diagnostics_result, "site_entry_waf", deadline, log):
+                    return False
                 await wait_for_ready(page, timeout_ms=_timeout_ms(deadline, 8000), log=log)
                 await _dismiss_current_popups()
                 return True
             except Exception as exc:
                 if is_driver_closed_error(exc):
                     raise
+                if attempt is not None and attempt.chain_started:
+                    return True
+                if not await _solve_oauth_waf(page, base_url, diagnostics_result, "site_entry_waf", deadline, log):
+                    return False
         return False
 
     root = base_url.rstrip("/")
@@ -1620,29 +1670,33 @@ async def click_site_oauth_entry(
             if attempt is not None and attempt.chain_started:
                 return attempt.active_page(page)
             if await bypass.has_cloudflare_challenge(page):
-                diagnostics_result = result if result is not None else {}
                 if not await _solve_oauth_cf(page, diagnostics_result, "site_entry_cf", deadline, log):
                     return page
-            await wait_for_ready(page, timeout_ms=_timeout_ms(deadline, 15000), log=log)
         except Exception as exc:
             if is_driver_closed_error(exc):
                 raise
             log(f"打开登录页失败（继续尝试当前页）：{type(exc).__name__}")
         if attempt is not None and attempt.chain_started:
             return attempt.active_page(page)
+        if not await _solve_oauth_waf(page, base_url, diagnostics_result, "site_entry_waf", deadline, log):
+            return None
+        await wait_for_ready(page, timeout_ms=_timeout_ms(deadline, 15000), log=log)
         await _dismiss_current_popups()
 
         entry_page = await _click_oauth_if_visible()
-        if entry_page is not None:
+        if entry_page is not None or diagnostics_result.get("waf_challenge") or diagnostics_result.get("waf_blocked"):
             return entry_page
 
         for _ in range(2):
-            if not await _try_switch_auth_panel():
+            switched = await _try_switch_auth_panel()
+            if diagnostics_result.get("waf_challenge") or diagnostics_result.get("waf_blocked"):
+                return None
+            if not switched:
                 break
             if attempt is not None and attempt.chain_started:
                 return attempt.active_page(page)
             entry_page = await _click_oauth_if_visible()
-            if entry_page is not None:
+            if entry_page is not None or diagnostics_result.get("waf_challenge") or diagnostics_result.get("waf_blocked"):
                 return entry_page
 
     log("未找到可点击的站点前端 OAuth 登录入口")
@@ -1978,7 +2032,7 @@ async def _finish_oauth_authorization(
                 return result
             result["stage"] = "callback_waf"
             if await is_waf_html(page):
-                await solve_waf(page, base_url, log, rounds=2)
+                await solve_waf(page, base_url, log, rounds=2, deadline=deadline)
             if waf_is_blocked(page):
                 result.update(waf_blocked=True, landed_back=False)
                 return result
@@ -2261,20 +2315,15 @@ async def trigger_oauth(
                 if not await _solve_oauth_cf(page, result, "site_entry_cf", deadline, log):
                     return result
             result["stage"] = "site_entry"
-            if await is_waf_html(page):
-                if not waf_is_blocked(page):
-                    await solve_waf(page, base_url, log, rounds=2)
-                if waf_is_blocked(page):
-                    result["waf_blocked"] = True
-                    log("站点明确拒绝访问，停止 OAuth 触发")
-                    attach_site_errors(result, await _safe_site_messages(page, error_collector), log)
-                    return result
+            if not await _solve_oauth_waf(page, base_url, result, "site_entry_waf", deadline, log):
+                return result
+            result["stage"] = "site_entry"
             attempt.armed = True
             log(f"尝试通过站点前端登录页触发 {provider.key} OAuth...")
             entry_page = await click_site_oauth_entry(
                 page, base_url, provider, log, error_collector, deadline=deadline, attempt=attempt, result=result,
             )
-            if result.get("cloudflare"):
+            if result.get("cloudflare") or result.get("waf_challenge") or result.get("waf_blocked"):
                 return result
             if entry_page is not None or attempt.chain_started:
                 result["frontend_entry"] = True
@@ -2283,8 +2332,7 @@ async def trigger_oauth(
                     base_url, provider, result, log, error_collector,
                     require_fresh=require_fresh, deadline=deadline, attempt=attempt,
                 )
-            if waf_is_blocked(page):
-                result["waf_blocked"] = True
+            if not await _solve_oauth_waf(page, base_url, result, "site_entry_waf", deadline, log):
                 return result
             log("站点前端未触发授权，申请新 state 后直连授权页")
             result["stage"] = "client_id"
@@ -2341,6 +2389,8 @@ async def trigger_oauth(
                                     attempt.active_page(page), base_url, provider, result, log, error_collector,
                                     require_fresh=require_fresh, deadline=deadline, attempt=attempt,
                                 )
+                        if not await _solve_oauth_waf(page, base_url, result, "site_entry_waf", deadline, log):
+                            return result
                         oauth_state, _state_diag = await fetch_oauth_state(
                             page, base_url, log, deadline=deadline, provider_key=provider.key,
                         )

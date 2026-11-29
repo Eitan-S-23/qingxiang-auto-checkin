@@ -77,6 +77,74 @@ def _ctx(*, cookie="fuli_session=abc", main_headers=None):
     )
 
 
+@pytest.mark.parametrize("clock_attr", ["deadline", "clock"])
+def test_page_access_recomputes_budget_after_navigation(monkeypatch, clock_attr):
+    from runtime.budget import Deadline
+    from solvers.registry import SolveResult
+    import time
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    ctx = _ctx()
+    setattr(ctx, clock_attr, Deadline(65))
+
+    async def navigate(*args, **kwargs):
+        now[0] += 15
+
+    page = SimpleNamespace(goto=AsyncMock(side_effect=navigate))
+    solve = AsyncMock(return_value=SolveResult.solved(""))
+    factory = Mock(return_value=SimpleNamespace(solve_result=solve))
+    monkeypatch.setattr(lucky.bypass, "TurnstileBypass", factory)
+
+    asyncio.run(lucky._goto_fuli(ctx, page))
+
+    assert page.goto.call_args.kwargs["timeout"] == 45000
+    assert solve.await_args.kwargs["timeout"] == 30
+    assert solve.await_args.kwargs["deadline"] == 145
+    assert solve.await_args.kwargs["mode"] == "page_access"
+    factory.assert_called_once_with(log=ctx.log)
+
+
+def test_page_access_allows_normal_challenge_wait_without_task_deadline(monkeypatch):
+    from solvers.registry import SolveResult
+
+    page = SimpleNamespace(goto=AsyncMock())
+    solve = AsyncMock(return_value=SolveResult.solved(""))
+    monkeypatch.setattr(lucky.bypass.TurnstileBypass, "solve_result", solve)
+
+    asyncio.run(lucky._goto_fuli(_ctx(), page))
+
+    assert page.goto.call_args.kwargs["timeout"] == 60000
+    assert solve.await_args.kwargs["timeout"] == 60
+    assert solve.await_args.kwargs["deadline"] is None
+
+
+@pytest.mark.parametrize("clock_attr", ["deadline", "clock"])
+@pytest.mark.parametrize("before_navigation", [True, False])
+def test_page_access_exhausted_budget_never_starts_challenge(monkeypatch, clock_attr, before_navigation):
+    from runtime.budget import Deadline
+    import time
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    ctx = _ctx()
+    setattr(ctx, clock_attr, Deadline(20 if before_navigation else 30))
+
+    async def navigate(*args, **kwargs):
+        now[0] += 10
+
+    page = SimpleNamespace(goto=AsyncMock(side_effect=navigate))
+    solve = AsyncMock()
+    monkeypatch.setattr(lucky.bypass.TurnstileBypass, "solve_result", solve)
+
+    with pytest.raises(TaskError) as caught:
+        asyncio.run(lucky._goto_fuli(ctx, page))
+
+    assert caught.value.reason == "timeout"
+    assert page.goto.await_count == (0 if before_navigation else 1)
+    solve.assert_not_awaited()
+
+
 def test_pending_cf_stops_lucky_before_cookie_reload_or_oauth(monkeypatch):
     from solvers.registry import SolveResult
     page = SimpleNamespace(goto=AsyncMock(), reload=AsyncMock(), url=lucky.FULI_ORIGIN)

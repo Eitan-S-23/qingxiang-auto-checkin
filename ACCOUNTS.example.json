@@ -37,6 +37,25 @@
     },
 
     {
+      "id": "example-qingxiang",
+      "name": "轻享AI",
+      "base_url": "https://gogogo.aiqingxiang.xyz",
+      "template": "sub2api",
+      "enabled": false,
+      "_说明": "复用 Sub2API 每日签到，当前待配置本站凭据。在管理界面填入本站 access_token/refresh_token，或 login.args.email/password 后启用。仅执行当天签到，不补签、不兑换。",
+      "login": {
+        "args": { "email": "", "password": "" }
+      },
+      "flow": { "login": ["access_token", "refresh", "password"] },
+      "policy": { "allow_browser": false },
+      "network": { "referer_path": "/check-in" },
+      "credentials": { "access_token": "", "refresh_token": "" },
+      "tasks": [
+        { "id": "daily", "method": "http_api", "title": "每日签到" }
+      ]
+    },
+
+    {
       "id": "example-agentrouter",
       "name": "示例 AgentRouter（OAuth 重登发放）",
       "base_url": "https://example-router.org",

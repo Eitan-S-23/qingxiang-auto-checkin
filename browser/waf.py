@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from config.settings import WAFConfig
 from net.esa import ACW_POSITIONS as _ACW_POSITIONS  # noqa: F401 - 兼容旧引用
-from net.esa import ESA_CHALLENGE_HEADER, ESA_WAF_COOKIES, acw_sc_v2, solve_acw_challenge
+from net.esa import ESA_CHALLENGE_HEADER, ESA_WAF_COOKIES, acw_sc_v2, challenge_kind, solve_acw_challenge
 
 from .runtime_loop import LogFn, is_driver_closed_error, noop, safe_goto
 
@@ -213,14 +213,8 @@ async def is_waf_html(page: Any) -> bool:
         html = (await page.content() or "").lower()
     except Exception:
         return True
-    return (
-        "aliyun_waf" in html
-        or "acw_sc__" in html
-        or "var arg1=" in html
-        or "slidecaptcha" in html
-        or "just a moment" in html
-        or "cf-challenge" in html
-        or "checking your browser" in html
+    return challenge_kind(html) in {"acw", "slider", "cloudflare"} or any(
+        marker in html for marker in ("aliyun_waf", "acw_sc__", "var arg1=", "checking your browser")
     )
 
 
@@ -255,11 +249,16 @@ async def wait_for_ready(page: Any, timeout_ms: int = 30000, log: LogFn = noop) 
         return False
 
 
-async def _solve_cloudflare(page: Any, log: LogFn, circuit: dict[str, Any]) -> bool:
+async def _solve_cloudflare(
+    page: Any, log: LogFn, circuit: dict[str, Any], *, deadline: float | None = None,
+) -> bool:
     from .bypass import TurnstileBypass
     from runtime.events import challenge_data, emit_challenge
 
-    result = await TurnstileBypass(log=log).solve_result(page, mode="page_access", timeout=20)
+    timeout = 20.0 if deadline is None else min(20.0, deadline - time.monotonic())
+    if timeout <= 0:
+        return False
+    result = await TurnstileBypass(log=log).solve_result(page, mode="page_access", timeout=timeout)
     circuit["challenge"] = challenge_data(result)
     emit_challenge(result)
     if result.ok:
@@ -267,50 +266,113 @@ async def _solve_cloudflare(page: Any, log: LogFn, circuit: dict[str, Any]) -> b
     return result.ok
 
 
-async def solve_waf(page: Any, base_url: str, log: LogFn = noop, rounds: int = 3) -> bool:
-    """通过真实页面导航执行 WAF JS 挑战，并对持续失败进行熔断。"""
+async def _solve_aliyun_slider(
+    page: Any, log: LogFn, circuit: dict[str, Any], deadline: float | None,
+) -> bool:
+    """同一文档最多尝试一次滑块；必须重新观察页面才能确认放行。"""
+    from .bypass import aliyun_captcha_solver
+
+    stop = min(deadline, time.monotonic() + 35.0) if deadline is not None else time.monotonic() + 35.0
+    if stop <= time.monotonic():
+        return False
+    document = ("url", str(getattr(page, "url", "") or ""))
+    try:
+        if callable(getattr(page, "evaluate", None)):
+            origin = await asyncio.wait_for(page.evaluate("() => performance.timeOrigin"),
+                                            timeout=max(0.01, min(2.0, stop - time.monotonic())))
+            if isinstance(origin, (int, float)) and not isinstance(origin, bool):
+                document = ("time_origin", origin)
+    except Exception as exc:
+        if is_driver_closed_error(exc):
+            raise
+    previous = circuit.get("slider_document")
+    # 无法确认文档身份时保守保留已尝试状态，不能因一次 evaluate 失败重复拖动。
+    if previous is not None and (previous == document or previous[0] == "url" or document[0] == "url"):
+        log("当前文档的阿里云滑块已尝试，保留挑战页面并停止重复处理")
+        return False
+    if stop <= time.monotonic():
+        return False
+    circuit["slider_document"] = document
+    log("检测到阿里云滑块，在当前文档尝试一次验证")
+    try:
+        await asyncio.wait_for(aliyun_captcha_solver(
+            page, log=log, wait_seconds=10, deadline=stop,
+        ), timeout=max(0.01, stop - time.monotonic()))
+        if stop > time.monotonic():
+            html = await asyncio.wait_for(page.content(), timeout=max(0.01, min(2.0, stop - time.monotonic())))
+            if html and stop > time.monotonic() and not await asyncio.wait_for(
+                is_waf_html(page), timeout=max(0.01, min(2.0, stop - time.monotonic())),
+            ):
+                circuit["fails"] = 0
+                log("阿里云滑块处理后已确认页面退出 WAF 挑战")
+                return True
+    except Exception as exc:
+        if is_driver_closed_error(exc):
+            raise
+        log(f"阿里云滑块尚未确认放行（{type(exc).__name__}）")
+    log("阿里云滑块挑战尚未通过，保留当前文档并停止后续操作")
+    return False
+
+
+async def solve_waf(
+    page: Any, base_url: str, log: LogFn = noop, rounds: int = 3, *, deadline: float | None = None,
+) -> bool:
+    """滑块在原文档尝试一次；旧 acw JS 挑战仍按原规则导航重试。"""
     circuit = waf_circuit(page)
     if circuit.get("blocked"):
         log("WAF 已熔断（出口 IP 被持续风控），跳过重复求解")
         return False
+    if deadline is not None and deadline <= time.monotonic():
+        return False
 
-    # 已有 CF 挑战必须在原文档里观察，不用导航为同一挑战重新开预算。
+    # 已有滑块/CF 必须在原文档里处理，不用导航为同一挑战重新开预算。
     try:
         html = (await page.content() or "").lower()
     except Exception:
         html = ""
+    if challenge_kind(html) == "slider":
+        return await _solve_aliyun_slider(page, log, circuit, deadline)
     if not any(marker in html for marker in ("aliyun_waf", "acw_sc__", "slidecaptcha", "var arg1=")):
-        return await _solve_cloudflare(page, log, circuit)
+        return await _solve_cloudflare(page, log, circuit, deadline=deadline)
 
     install_esa_healer(getattr(page, "context", None))
     for round_index in range(rounds):
+        if deadline is not None and deadline <= time.monotonic():
+            return False
         log(f"WAF 绕过尝试 {round_index + 1}/{rounds}（页面导航触发 JS 挑战）...")
         if round_index:
             # 上一轮没放行多半是 HttpOnly 旧 acw_sc__v2 卡住的重出题循环：清掉整组 WAF
             # Cookie 让这一轮从头出题，而不是带着同一个旧值继续空等。
             await reset_waf_cookies(page, base_url)
         try:
-            await safe_goto(page, base_url + "/console", wait_until="domcontentloaded", timeout=25000, log=log)
+            timeout = 25000 if deadline is None else max(1, int(min(25.0, deadline - time.monotonic()) * 1000))
+            await safe_goto(page, base_url + "/console", wait_until="domcontentloaded", timeout=timeout, log=log)
         except Exception as exc:
             if is_driver_closed_error(exc):
                 raise
             log(f"WAF 求解导航中断（继续等待）：{type(exc).__name__}")
 
-        # 阿里云 JS 挑战仅观察自然放行；若这一跳转为 CF，交给同一结构化会话。
+        # 阿里云 JS 挑战仅观察自然放行；若这一跳转为滑块/CF，交给对应的原文档处理。
         for _ in range(15):
-            await asyncio.sleep(1.0)
+            if deadline is not None and deadline <= time.monotonic():
+                return False
+            await asyncio.sleep(1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic())))
             try:
                 current_html = (await page.content() or "").lower()
             except Exception:
                 current_html = ""
+            if challenge_kind(current_html) == "slider":
+                return await _solve_aliyun_slider(page, log, circuit, deadline)
             if any(marker in current_html for marker in ("just a moment", "cf-challenge", "challenge-platform", "checking your browser")):
-                return await _solve_cloudflare(page, log, circuit)
+                return await _solve_cloudflare(page, log, circuit, deadline=deadline)
             if current_html and not await is_waf_html(page):
                 log(f"WAF 挑战已通过（第 {round_index + 1} 轮）")
                 circuit["fails"] = 0
                 return True
         log(f"WAF 挑战未通过，重试 {round_index + 1}/{rounds}")
 
+    if deadline is not None and deadline <= time.monotonic():
+        return False
     circuit["fails"] = int(circuit.get("fails", 0)) + 1
     if circuit["fails"] >= WAF_BLOCK_THRESHOLD:
         circuit["blocked"] = True
@@ -490,7 +552,9 @@ async def clear_page_challenge(page: Any, base_url: str, path: str, deadline: fl
                 visible_slider = False
                 query = getattr(helper, "query_selector", None)
                 if callable(query):
-                    container = await asyncio.wait_for(query("#nocaptcha, #nc_1_wrapper"), timeout=max(0.01, min(2.0, left())))
+                    container = await asyncio.wait_for(query(
+                        "#nocaptcha, #nc_1_wrapper, #aliyunCaptcha-sliding-wrapper, #aliyunCaptcha-sliding-body",
+                    ), timeout=max(0.01, min(2.0, left())))
                     if container is not None:
                         visible_slider = await asyncio.wait_for(container.is_visible(), timeout=max(0.01, min(2.0, left())))
                 if kind == "slider" or helper_kind == "slider" or visible_slider:

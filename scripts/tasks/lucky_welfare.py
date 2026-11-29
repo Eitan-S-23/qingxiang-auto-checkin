@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from collections.abc import Mapping
 from http.cookiejar import Cookie, CookieJar
 from typing import Any
@@ -873,10 +874,29 @@ async def _browser_checkin_api(page: Any) -> Outcome:
     raise TaskError("福利站浏览器 API 未确认签到结果", payload={"action": action, "status": after})
 
 
-async def _goto_fuli(page: Any) -> None:
-    await page.goto(FULI_ORIGIN + "/", wait_until="domcontentloaded", timeout=60000)
+async def _goto_fuli(ctx: Any, page: Any) -> None:
+    from runtime.budget import TEARDOWN_RESERVE_SECONDS
     from runtime.events import challenge_data, emit_challenge
-    result = await bypass.TurnstileBypass().solve_result(page, mode="page_access", timeout=10)
+
+    # 登录阶段用 LoginContext.deadline，任务阶段用 TaskContext.clock；两者共享同一硬截止点。
+    clock = getattr(ctx, "clock", None) or getattr(ctx, "deadline", None)
+    deadline = getattr(clock, "at", None)
+    if deadline is not None:
+        deadline -= TEARDOWN_RESERVE_SECONDS
+
+    def remaining() -> float:
+        seconds = 60.0 if deadline is None else min(60.0, deadline - time.monotonic())
+        if seconds <= 0:
+            raise TaskError(f"{SITE_LABEL}页面验证预算已耗尽", reason="timeout")
+        return seconds
+
+    await page.goto(
+        FULI_ORIGIN + "/", wait_until="domcontentloaded", timeout=max(1, int(remaining() * 1000)),
+    )
+    # 导航可能已耗掉大部分预算；验证不能另起完整计时，更不能占用保存登录态的收尾时间。
+    result = await bypass.TurnstileBypass(log=getattr(ctx, "log", None)).solve_result(
+        page, mode="page_access", timeout=remaining(), deadline=deadline,
+    )
     emit_challenge(result)
     if not result.ok:
         raise VerificationRequired(f"{SITE_LABEL}页面验证尚未确认", data=challenge_data(result))
@@ -966,7 +986,7 @@ async def _browser_session(
     cookie_hint: str = "",
 ) -> tuple[dict[str, Any], str]:
     """确保页面拥有福利站会话，返回 ``(self, 福利站 Cookie)``。"""
-    await _goto_fuli(page)
+    await _goto_fuli(ctx, page)
     if _page_origin(page) not in {"", FULI_ORIGIN}:
         raise TaskError(f"浏览器未停留在 {SITE_LABEL} 同源页面", reason="unconfirmed")
 

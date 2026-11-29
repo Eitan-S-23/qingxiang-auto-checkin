@@ -152,3 +152,173 @@ def test_solve_waf_resets_cookies_before_retry_round(monkeypatch):
     # 首轮直接导航；第二轮先清 WAF Cookie 再导航，打断 HttpOnly 旧值造成的重出题循环。
     assert calls == ["goto", "reset", "goto"]
     assert page.context.handlers.get("response")
+
+
+V2_CHALLENGE = (
+    '<html><script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>'
+    '<script>var CF_APP_WAF = {}; initCaptcha();</script><div id="captcha-element"></div>'
+    '<div id="traceid">private-trace</div></html>'
+)
+
+
+@pytest.mark.parametrize("body, expected", [
+    (V2_CHALLENGE, True),
+    ('<html><div id="aliyunCaptcha-sliding-body"></div></html>', True),
+    ('<html><div id="nc_1_wrapper"></div></html>', True),
+    ('<html><script src="aliyunCaptcha/AliyunCaptcha.js"></script><button>Login</button></html>', False),
+])
+def test_is_waf_html_recognizes_v2_without_flagging_plain_sdk(body, expected):
+    assert asyncio.run(waf.is_waf_html(SimpleNamespace(content=AsyncMock(return_value=body)))) is expected
+
+
+@pytest.mark.parametrize("body", [V2_CHALLENGE, '<html><div id="nc_1_wrapper"></div></html>'])
+@pytest.mark.parametrize("solver_result", [False, True])
+def test_slider_unresolved_is_attempted_once_without_navigation_or_ip_block(monkeypatch, body, solver_result):
+    from browser import bypass
+
+    page = SimpleNamespace(context=_Context([]), content=AsyncMock(return_value=body),
+                           evaluate=AsyncMock(return_value=123), url="https://site.invalid/login")
+    solver = AsyncMock(return_value=solver_result)
+    goto = AsyncMock()
+    reset = AsyncMock()
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", solver)
+    monkeypatch.setattr(waf, "safe_goto", goto)
+    monkeypatch.setattr(waf, "reset_waf_cookies", reset)
+    logs = []
+
+    async def scenario():
+        for _ in range(waf.WAF_BLOCK_THRESHOLD + 1):
+            assert not await waf.solve_waf(page, "https://site.invalid", log=logs.append)
+
+    asyncio.run(scenario())
+    solver.assert_awaited_once()
+    goto.assert_not_awaited()
+    reset.assert_not_awaited()
+    assert waf.waf_circuit(page)["fails"] == 0
+    assert not waf.waf_is_blocked(page)
+    assert "private-trace" not in str(logs)
+
+
+def test_slider_success_requires_live_page_to_clear(monkeypatch):
+    from browser import bypass
+
+    page = SimpleNamespace(content=AsyncMock(return_value=V2_CHALLENGE), evaluate=AsyncMock(return_value=123))
+
+    async def solve(*_args, **_kwargs):
+        page.content.return_value = "<html><button>Login</button></html>"
+        return True
+
+    solver = AsyncMock(side_effect=solve)
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", solver)
+    goto = AsyncMock()
+    monkeypatch.setattr(waf, "safe_goto", goto)
+    assert asyncio.run(waf.solve_waf(page, "https://site.invalid"))
+    solver.assert_awaited_once()
+    goto.assert_not_awaited()
+    assert not waf.waf_is_blocked(page)
+
+
+def test_slider_allows_one_attempt_after_a_new_document(monkeypatch):
+    from browser import bypass
+
+    page = SimpleNamespace(content=AsyncMock(return_value=V2_CHALLENGE),
+                           evaluate=AsyncMock(side_effect=[123, 123, 456]))
+    solver = AsyncMock(return_value=False)
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", solver)
+
+    async def scenario():
+        for _ in range(3):
+            assert not await waf.solve_waf(page, "https://site.invalid")
+
+    asyncio.run(scenario())
+    assert solver.await_count == 2
+    assert not waf.waf_is_blocked(page)
+
+
+def test_acw_becoming_slider_stops_retry_navigation(monkeypatch):
+    from browser import bypass
+
+    page = SimpleNamespace(context=_Context([]), content=AsyncMock(side_effect=[CHALLENGE, V2_CHALLENGE,
+                                                                                 V2_CHALLENGE, V2_CHALLENGE]))
+    solver = AsyncMock(return_value=False)
+    goto = AsyncMock()
+    reset = AsyncMock()
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", solver)
+    monkeypatch.setattr(waf, "safe_goto", goto)
+    monkeypatch.setattr(waf, "reset_waf_cookies", reset)
+    monkeypatch.setattr(waf.asyncio, "sleep", AsyncMock())
+    assert not asyncio.run(waf.solve_waf(page, "https://site.invalid", rounds=3))
+    solver.assert_awaited_once()
+    goto.assert_awaited_once()
+    reset.assert_not_awaited()
+    assert waf.waf_circuit(page)["fails"] == 0
+
+
+def test_slider_solver_obeys_supplied_deadline_without_blocking_ip(monkeypatch):
+    from browser import bypass
+    import time
+
+    page = SimpleNamespace(content=AsyncMock(return_value=V2_CHALLENGE), evaluate=AsyncMock(return_value=123))
+    received = []
+
+    async def stalled(_page, *, deadline, **_kwargs):
+        received.append(deadline)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", stalled)
+
+    async def scenario():
+        started = time.monotonic()
+        deadline = started + 0.03
+        assert not await waf.solve_waf(page, "https://site.invalid", deadline=deadline)
+        assert received == [deadline]
+        assert time.monotonic() - started < 0.5
+        assert not waf.waf_is_blocked(page)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("solver_result", [False, True])
+@pytest.mark.parametrize("cleared", [False, True])
+def test_v2_helper_slider_always_rechecks_original_api(monkeypatch, solver_result, cleared):
+    from browser import bypass
+    import time
+
+    container = SimpleNamespace(is_visible=AsyncMock(return_value=True))
+    helper = SimpleNamespace(goto=AsyncMock(), content=AsyncMock(return_value=V2_CHALLENGE),
+                             query_selector=AsyncMock(return_value=container), close=AsyncMock())
+    probe = AsyncMock(side_effect=[
+        {"status": 200, "body": V2_CHALLENGE},
+        {"status": 200, "body": '{"success": true, "data": {"id": 7}}' if cleared else V2_CHALLENGE},
+    ])
+    page = SimpleNamespace(context=SimpleNamespace(new_page=AsyncMock(return_value=helper)), evaluate=probe)
+    solver = AsyncMock(return_value=solver_result)
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", solver)
+    result = asyncio.run(waf.clear_page_challenge(
+        page, "https://site.invalid", "/api/user/self", time.monotonic() + 10,
+    ))
+    assert result == ("cleared:navigation" if cleared else "unsolved:slider")
+    solver.assert_awaited_once()
+    assert solver.await_args.args == (helper,)
+    assert "#aliyunCaptcha-sliding-body" in helper.query_selector.await_args.args[0]
+    assert probe.await_count == 2
+    for call in probe.await_args_list:
+        assert call.args[1][0] == "https://site.invalid/api/user/self"
+    helper.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("documents", [[123, RuntimeError("probe failed")], [RuntimeError("probe failed"), 123]])
+def test_slider_document_probe_failure_cannot_repeat_attempt(monkeypatch, documents):
+    from browser import bypass
+
+    page = SimpleNamespace(content=AsyncMock(return_value=V2_CHALLENGE), evaluate=AsyncMock(side_effect=documents))
+    solver = AsyncMock(return_value=False)
+    monkeypatch.setattr(bypass, "aliyun_captcha_solver", solver)
+
+    async def scenario():
+        assert not await waf.solve_waf(page, "https://site.invalid")
+        assert not await waf.solve_waf(page, "https://site.invalid")
+
+    asyncio.run(scenario())
+    solver.assert_awaited_once()
+    assert not waf.waf_is_blocked(page)

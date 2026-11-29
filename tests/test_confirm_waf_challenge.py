@@ -318,6 +318,84 @@ def test_slider_failure_releases_pressed_mouse_without_echoing_exception(monkeyp
     assert "private-response-body" not in str(logs)
 
 
+def _v2_slider_page(*, clears=True, rejected=False, verifying=False):
+    from unittest.mock import AsyncMock
+
+    track = SimpleNamespace(is_visible=AsyncMock(return_value=True),
+                            bounding_box=AsyncMock(return_value={"x": 336, "y": 270, "width": 320, "height": 40}))
+    grip = SimpleNamespace(is_visible=AsyncMock(return_value=True),
+                           bounding_box=AsyncMock(return_value={"x": 336, "y": 270, "width": 40, "height": 40}))
+    mouse = SimpleNamespace(move=AsyncMock(), down=AsyncMock(), up=AsyncMock())
+
+    async def query(selector):
+        if "#aliyunCaptcha-sliding-body #aliyunCaptcha-sliding-slider" in selector:
+            return None if (clears or rejected or verifying) and mouse.up.await_count else grip
+        if "#aliyunCaptcha-sliding-body" in selector:
+            return track
+        return None
+
+    async def wait_for_handle(selector, **_kwargs):
+        assert "#aliyunCaptcha-sliding-body #aliyunCaptcha-sliding-slider" in selector
+
+    async def observe(script):
+        if "rejected:" in script:
+            visible = not clears or rejected or verifying
+            return {"v2": visible, "visible": visible, "rejected": rejected}
+        return "#aliyunCaptcha-sliding-wrapper" in script
+
+    return SimpleNamespace(
+        evaluate=AsyncMock(side_effect=observe),
+        wait_for_selector=AsyncMock(side_effect=wait_for_handle),
+        query_selector=AsyncMock(side_effect=query), mouse=mouse,
+    )
+
+
+def test_aliyun_v2_slider_uses_actual_track_not_full_width_wrapper(monkeypatch):
+    from browser import bypass
+
+    page = _v2_slider_page()
+    monkeypatch.setattr(bypass.random, "uniform", lambda *_: 0.0)
+    monkeypatch.setattr(bypass.random, "randint", lambda *_: 15)
+    assert asyncio.run(bypass.aliyun_captcha_solver(page, wait_seconds=0))
+    points = [call.args for call in page.mouse.move.await_args_list]
+    assert points[0] == (356, 290)
+    assert points[-1] == (636, 290), "真实轨道宽320；wrapper宽680不是可拖动范围"
+    page.mouse.down.assert_awaited_once()
+    page.mouse.up.assert_awaited_once()
+
+
+def test_aliyun_v2_slider_still_visible_after_drag_is_not_solved(monkeypatch):
+    from browser import bypass
+
+    page = _v2_slider_page(clears=False)
+    monkeypatch.setattr(bypass.random, "uniform", lambda *_: 0.0)
+    assert not asyncio.run(bypass.aliyun_captcha_solver(page, wait_seconds=0))
+    page.mouse.down.assert_awaited_once()
+    page.mouse.up.assert_awaited_once()
+
+
+def test_aliyun_v2_hidden_handle_with_rejection_is_not_solved(monkeypatch):
+    from browser import bypass
+
+    page = _v2_slider_page(rejected=True)
+    logs = []
+    monkeypatch.setattr(bypass.random, "uniform", lambda *_: 0.0)
+    assert not asyncio.run(bypass.aliyun_captcha_solver(page, wait_seconds=0, log=logs.append))
+    assert any("明确返回验证失败" in line for line in logs)
+    page.mouse.down.assert_awaited_once()
+    page.mouse.up.assert_awaited_once()
+
+
+def test_aliyun_v2_hidden_handle_while_verifying_is_not_solved(monkeypatch):
+    from browser import bypass
+
+    page = _v2_slider_page(verifying=True)
+    monkeypatch.setattr(bypass.random, "uniform", lambda *_: 0.0)
+    assert not asyncio.run(bypass.aliyun_captcha_solver(page, wait_seconds=0))
+    page.mouse.down.assert_awaited_once()
+    page.mouse.up.assert_awaited_once()
+
+
 def test_slider_expired_budget_performs_no_browser_operations():
     from browser import bypass
 

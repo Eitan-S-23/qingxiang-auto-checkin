@@ -1553,8 +1553,10 @@ const sandbox = {
 def linuxdo_probe_js():
     from playwright._impl._driver import compute_driver_executable
 
+    from browser.oauth_providers import LINUXDO_SESSION_PROBE_SCRIPT
     from scripts.tasks import linuxdo_browse as browse
 
+    assert browse._SESSION_PROBE_SCRIPT is LINUXDO_SESSION_PROBE_SCRIPT
     node = Path(compute_driver_executable()[0])
     assert node.is_file(), "Playwright 自带 Node 必须可用，不能跳过真实 JavaScript 回归"
 
@@ -1568,6 +1570,34 @@ def linuxdo_probe_js():
         return json.loads(result.stdout)
 
     return run
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ({"text": '{"current_user":{"id":23}}'}, "authenticated"),
+    ({"status": 404, "text": ""}, "anonymous"),
+    ({"text": '{"current_user":null}'}, "anonymous"),
+    ({"text": '{"current_user":{"id":0}}'}, "unexpected_response"),
+    ({"text": '<html>current-user avatar</html>'}, "unexpected_response"),
+    ({"text": '{"current_user":{"id":23}}', "redirected": True}, "unexpected_response"),
+    ({"text": '{"current_user":{"id":23}}', "headers": {"cf-mitigated": "challenge"}}, "challenge"),
+    ({"error": "AbortError"}, "timeout"),
+    ({"error": "TypeError"}, "network_error"),
+])
+def test_linuxdo_capture_uses_shared_real_session_probe(linuxdo_probe_js, monkeypatch, scenario, expected):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from browser import session
+    from browser.oauth_providers import LINUXDO_SESSION_PROBE_SCRIPT
+
+    raw = linuxdo_probe_js(**scenario)["probe"]
+    page = SimpleNamespace(
+        url="https://linux.do/", title=AsyncMock(return_value="Linux DO"),
+        evaluate=AsyncMock(return_value=raw),
+    )
+    monkeypatch.setattr(session.bypass, "has_cloudflare_challenge", AsyncMock(return_value=False))
+    assert asyncio.run(session._linuxdo_capture_confirmation(page)) == expected
+    page.evaluate.assert_awaited_once_with(LINUXDO_SESSION_PROBE_SCRIPT)
 
 
 @pytest.mark.parametrize("scenario,reason,fmt", [
@@ -2618,6 +2648,69 @@ def test_builtin_checkin_state_uses_boolean_values_not_truthiness(module_name, v
     )
     state = asyncio.run(module.fetch_state(ctx))
     assert state["checked_in_today"] is expected
+
+
+def _sub2api_checkin_ctx(state, reward=None):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    return SimpleNamespace(
+        http=SimpleNamespace(
+            get=Mock(return_value={"code": 0, "data": state}),
+            request=Mock(return_value={"code": 0, "data": reward}),
+        ),
+        store=SimpleNamespace(get=Mock(return_value=None), put=Mock()),
+        log=Mock(),
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, 0, "false", "0"])
+@pytest.mark.parametrize("checked", [False, True])
+def test_sub2api_closed_checkin_never_posts_and_preserves_already_done(enabled, checked):
+    from templates.builtin import sub2api
+
+    ctx = _sub2api_checkin_ctx({"enabled": enabled, "checked_in_today": checked, "balance": 0})
+    outcome = asyncio.run(sub2api.run(ctx))
+
+    assert outcome.verdict is (Verdict.ALREADY_DONE if checked else Verdict.NO_EFFECT)
+    if not checked:
+        assert outcome.reason == "not_open"
+    assert outcome.data["current_quota"] == 0
+    assert outcome.display.text == "$0.0000"
+    ctx.http.get.assert_called_once_with("/api/v1/check-in/status")
+    ctx.http.request.assert_not_called()
+    ctx.store.put.assert_not_called()
+
+
+@pytest.mark.parametrize("flags", [{}, {"enabled": True}, {"enabled": "true"}, {"enabled": None}, {"enabled": "unknown"}])
+def test_sub2api_checkin_submits_once_and_reads_reward(flags):
+    from templates.builtin import sub2api
+
+    ctx = _sub2api_checkin_ctx(
+        {"checked_in_today": False, "balance": 0, **flags},
+        {"already_checked_in": False, "reward_amount": 0.5, "balance": 2.5},
+    )
+    outcome = asyncio.run(sub2api.run_http(ctx))
+
+    assert outcome.verdict is Verdict.SUCCESS
+    assert outcome.data["quota_awarded"] == 0.5
+    assert outcome.data["current_quota"] == 2.5
+    assert outcome.display.text == "$2.50"
+    assert ("获得", "$0.50") in outcome.display.extras
+    ctx.http.get.assert_called_once_with("/api/v1/check-in/status")
+    ctx.http.request.assert_called_once_with("POST", "/api/v1/check-in", json_body={})
+
+
+@pytest.mark.parametrize("reward", [None, {}])
+def test_sub2api_empty_checkin_response_is_unconfirmed(reward):
+    from templates.builtin import sub2api
+
+    ctx = _sub2api_checkin_ctx({"enabled": True, "checked_in_today": False}, reward)
+    outcome = asyncio.run(sub2api.run(ctx))
+
+    assert outcome.verdict is Verdict.FAILED
+    assert outcome.reason == "unconfirmed"
+    ctx.http.request.assert_called_once_with("POST", "/api/v1/check-in", json_body={})
 
 
 @pytest.mark.parametrize("value", [False, 0, "false", "0"])

@@ -28,6 +28,7 @@ for _path in (_HERE, _REPO_ROOT):
         sys.path.insert(0, str(_path))
 
 from browser import bypass  # noqa: E402
+from browser.oauth_providers import LINUXDO_SESSION_PROBE_SCRIPT as _SESSION_PROBE_SCRIPT  # noqa: E402
 from browser.service import decode_state, encode_state  # noqa: E402
 from core.outcome import DisplaySpec  # noqa: E402
 from login.base import LoginState  # noqa: E402
@@ -515,54 +516,6 @@ async def _spa_open_topic(page: Any, topic_id: str, *, from_list: bool) -> str:
 async def _topic_state(page: Any, topic_id: str, timeout: int) -> str:
     value = await _poll(page, _TOPIC_STATE_JS, topic_id, lambda v: v in {"ready", "missing", "error"}, timeout)
     return value if value in {"ready", "missing", "error"} else "timeout"
-
-
-_SESSION_PROBE_SCRIPT = r"""async () => {
-    const endpoint = 'https://linux.do/session/current.json';
-    if (location.origin !== 'https://linux.do') {
-        return {authenticated:false, anonymous:false, status:0, format:'wrong_origin'};
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    try {
-        const r = await fetch(endpoint, {
-            credentials:'include', cache:'no-store',
-            headers:{Accept:'application/json', 'X-Requested-With':'XMLHttpRequest',
-                     'Discourse-Present':'true'},
-            signal:controller.signal
-        });
-        const text = await r.text();
-        const body = text.trim();
-        const contentType = (r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-        const sameEndpoint = !r.redirected && r.url === endpoint;
-        let data = null, format = body ? 'text' : 'empty';
-        if (body) {
-            try { data = JSON.parse(body); format = 'json'; }
-            catch (_) { if (/^\s*(?:<!doctype\s+html|<html\b)/i.test(body)) format = 'html'; }
-        }
-        // 不以 Server: cloudflare 或状态码猜测挑战；普通响应也会经过 Cloudflare。
-        const challenged = r.headers.get('cf-mitigated') === 'challenge' || (
-            format !== 'json' && /window\._cf_chl_opt|<title>\s*Just a moment[.\s]*<\/title>/i.test(body)
-        );
-        const authenticated = sameEndpoint && !challenged && r.ok && data &&
-            data.current_user && Number.isInteger(data.current_user.id) && data.current_user.id > 0;
-        // Discourse SessionController#current 对匿名返回 404 + 空正文，不是 JSON。
-        // 普通 404 HTML / JSON 错误、任意 JSON 中缺少 current_user 都不足以证明登出。
-        const anonymous = sameEndpoint && !challenged && (
-            (r.status === 404 && text.length === 0) ||
-            (r.ok && data && Object.hasOwn(data, 'current_user') && data.current_user === null) ||
-            ([401, 403, 404].includes(r.status) && data && data.error_type === 'not_logged_in')
-        );
-        return {
-            authenticated:Boolean(authenticated), anonymous:Boolean(anonymous), status:r.status, format,
-            challenged, same_endpoint:sameEndpoint, body_length:text.length,
-            content_type:/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(contentType) ? contentType : 'unknown'
-        };
-    } catch (e) {
-        return {authenticated:false, anonymous:false, status:0,
-                format:e.name === 'AbortError' ? 'timeout' : 'network_error'};
-    } finally { clearTimeout(timer); }
-}"""
 
 
 def _probe_summary(probe: dict[str, Any]) -> str:

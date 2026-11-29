@@ -93,7 +93,15 @@ def challenge_kind(body: str) -> str:
     if solve_acw_challenge(text):
         return "acw"
     lowered = text.lower()
-    if "slidecaptcha" in lowered or "nc_1_wrapper" in lowered or ("aliyun_waf" in lowered and "captcha" in lowered):
+    # v2 SDK 也会出现在普通登录页；必须同时有 WAF 上下文或已挂载的滑块控件。
+    aliyun_v2_waf = "aliyuncaptcha" in lowered and any(
+        marker in lowered for marker in ("cf_app_waf", "aliyun_waf")
+    )
+    aliyun_v2_slider = re.search(
+        r"\bid\s*=\s*['\"]aliyuncaptcha-sliding-(?:wrapper|body|slider)['\"]", lowered,
+    )
+    if ("slidecaptcha" in lowered or "nc_1_wrapper" in lowered
+            or ("aliyun_waf" in lowered and "captcha" in lowered) or aliyun_v2_waf or aliyun_v2_slider):
         return "slider"
     if "just a moment" in lowered or "cf-challenge" in lowered or "challenge-platform" in lowered:
         return "cloudflare"

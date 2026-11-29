@@ -1133,6 +1133,12 @@ async def aliyun_captcha_solver(
 
     stop = deadline if deadline is not None else time.monotonic() + 30.0 + max(0.0, float(wait_seconds))
     holding = False
+    # v2 的外层 wrapper 可能占满页面；实际轨道是 sliding-body，不能拖到 wrapper 右缘。
+    track_selector = '#nocaptcha .nc_scale, #nc_1_wrapper .nc_scale, #aliyunCaptcha-sliding-body'
+    handle_selector = (
+        '#nocaptcha .btn_slide, #nc_1_wrapper .btn_slide, '
+        '#aliyunCaptcha-sliding-body #aliyunCaptcha-sliding-slider'
+    )
 
     def emit(message: str) -> None:
         if callable(log):
@@ -1150,17 +1156,17 @@ async def aliyun_captcha_solver(
 
     try:
         present = await operation(lambda: page.evaluate("""() => Boolean(document.querySelector(
-            '#traceid, #nocaptcha, #nc_1_wrapper'
+            '#traceid, #nocaptcha, #nc_1_wrapper, #aliyunCaptcha-sliding-wrapper'
         ))"""))
         if not present:
             return True  # 兼容旧调用；不是服务端已放行的证据。
-        wait_cap = left(10.0)
+        wait_cap = left(20.0)
         # Playwright 内部分配超时必须严格短于外层 asyncio.wait_for，避免取消后留下未回收的 Future 异常。
         pw_seconds = max(0.05, wait_cap - 0.5) if wait_cap > 1.0 else wait_cap * 0.5
         pw_ms = max(1, int(pw_seconds * 1000))
         try:
             await operation(lambda: page.wait_for_selector(
-                '#nocaptcha, #nc_1_wrapper', state='visible', timeout=pw_ms,
+                handle_selector, state='visible', timeout=pw_ms,
             ), wait_cap + 0.5)
         except Exception:
             try:
@@ -1179,8 +1185,8 @@ async def aliyun_captcha_solver(
             except Exception:
                 pass
             raise
-        scale = await operation(lambda: page.query_selector('#nocaptcha .nc_scale, #nc_1_wrapper .nc_scale'))
-        handle = await operation(lambda: page.query_selector('#nocaptcha .btn_slide, #nc_1_wrapper .btn_slide'))
+        scale = await operation(lambda: page.query_selector(track_selector))
+        handle = await operation(lambda: page.query_selector(handle_selector))
         if scale is None or handle is None:
             emit('阿里云验证轨道或手柄尚未就绪')
             return False
@@ -1221,8 +1227,26 @@ async def aliyun_captcha_solver(
         holding = False
         observe_stop = min(stop, time.monotonic() + max(0.0, float(wait_seconds)))
         while True:
-            current = await operation(lambda: page.query_selector('#nocaptcha .btn_slide, #nc_1_wrapper .btn_slide'))
-            if current is None or not await operation(current.is_visible):
+            state = await operation(lambda: page.evaluate("""() => {
+                const visible = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+                };
+                const root = document.querySelector('#aliyunCaptcha-sliding-wrapper');
+                return {
+                    v2: Boolean(root), visible: visible(root),
+                    rejected: visible(document.querySelector('#aliyunCaptcha-sliding-body #aliyunCaptcha-sliding-fail-text')),
+                };
+            }"""))
+            if isinstance(state, dict) and state.get('rejected') is True:
+                emit('阿里云验证控件明确返回验证失败，不重复拖动')
+                return False
+            current = await operation(lambda: page.query_selector(handle_selector))
+            handle_gone = current is None or not await operation(current.is_visible)
+            # v2 失败或校验中都会隐藏把手；外层仍可见时不能当作通过。
+            v2_visible = isinstance(state, dict) and state.get('v2') and state.get('visible')
+            if handle_gone and not v2_visible:
                 emit('阿里云验证控件已退出，等待调用方确认接口放行')
                 return True
             if time.monotonic() >= observe_stop:

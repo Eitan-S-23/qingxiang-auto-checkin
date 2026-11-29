@@ -147,6 +147,7 @@ async def fetch_state(ctx: Any) -> dict[str, Any]:
             state["state_error"] = _classify(exc)
             return state
         state["checked_in_today"] = _checked_in(data)
+        state["enabled"] = _flag(data.get("enabled")) if isinstance(data, dict) else None
         state["balance"] = _first(data, BALANCE_KEYS)
         state["raw"] = data
     return state
@@ -158,6 +159,11 @@ async def run(ctx: Any) -> Outcome:
         return already_done("今日已签到。", data={"source": "http_api", **_balance_data(state)}).with_display(
             _display(state.get("balance"))
         )
+
+    if state.get("enabled") is False:
+        return no_effect(
+            "站点未开启签到。", reason="not_open", data={"source": "http_api", **_balance_data(state)}
+        ).with_display(_display(state.get("balance")))
 
     last_error: TaskError | None = None
     for checkin_path, status_path in _endpoint_candidates(ctx):

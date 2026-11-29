@@ -2137,3 +2137,60 @@ def test_provider_state_rotated_ignores_domain_metadata_and_expiry_removal():
     previous["cookies"][0]["expires"] = 200
     current["cookies"][0]["expires"] = -1
     assert not storage_scope.provider_state_rotated(previous, current, "github", now=100)
+
+
+@pytest.mark.parametrize("stage", ["site_entry_waf", "callback_waf"])
+def test_oauth_waf_challenge_is_verification_not_login_or_configuration(stage):
+    from core.errors import VerificationRequired
+    from login.oauth import _oauth_error
+
+    error = _oauth_error("linuxdo", "configured", {
+        "waf_challenge": True, "landed_back": False, "stage": stage,
+        "client_id_missing": True, "state_error": "private-state",
+        "waf_diagnostics": {"stage": stage, "kind": "slider", "reason": "challenge_unresolved",
+                            "body": "private-html", "traceid": "private-trace"},
+    })
+    assert isinstance(error, VerificationRequired)
+    assert error.reason == "need_verification"
+    assert error.data["oauth"]["waf_challenge"] is True
+    assert error.data["oauth"]["waf_diagnostics"] == {
+        "stage": stage, "kind": "slider", "reason": "challenge_unresolved",
+    }
+    assert "保留旧认证信息" in str(error)
+    for secret in ("private-state", "private-html", "private-trace", "未开启", "IP", "封禁"):
+        assert secret not in str(error) + str(error.data)
+
+
+@pytest.mark.parametrize("field", ["stage", "kind", "reason"])
+@pytest.mark.parametrize("value", ["private-token", "https://site.invalid/?code=secret", {"body": "secret"}])
+def test_oauth_waf_diagnostics_only_accept_internal_enumerations(field, value):
+    from login.oauth import _oauth_error
+
+    diagnostics = {"stage": "site_entry_waf", "kind": "slider", "reason": "solver_failed"}
+    diagnostics[field] = value
+    error = _oauth_error("linuxdo", "configured", {"waf_challenge": True, "waf_diagnostics": diagnostics})
+    assert error.reason == "need_verification"
+    assert field not in error.data["oauth"]["waf_diagnostics"]
+    for secret in ("private-token", "secret", "https://"):
+        assert secret not in str(error) + str(error.data)
+
+
+def test_engine_waf_challenge_preserves_existing_credentials(memory_browser, monkeypatch, tmp_path):
+    _http_balances(monkeypatch)
+    memory_browser.link = {
+        "landed_back": False, "fresh_authorization": False, "waf_challenge": True,
+        "stage": "site_entry_waf",
+        "waf_diagnostics": {"stage": "site_entry_waf", "kind": "slider", "reason": "challenge_unresolved"},
+    }
+    spec = _spec()
+    overlay = Overlay(path=tmp_path / "waf-failed.json").load()
+    overlay.record_credentials(spec, browser_state=encode_state(_site_state()), access_token=OLD_TOKEN)
+    before = dict(overlay.entry(spec.id).fields)
+    result = asyncio.run(engine.run_account(
+        spec, overlay=overlay, oauth_state=lambda _provider, _name: encode_state(_shared_state()),
+    ))
+    assert not result.ok
+    assert result.records[0].outcome.reason == "need_verification"
+    assert dict(overlay.entry(spec.id).fields) == before
+    assert memory_browser.storage_state_calls == 0
+    assert memory_browser.contexts[0].closed

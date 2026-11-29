@@ -1214,7 +1214,16 @@ def test_resource_close_timeouts_do_not_block_business_result(monkeypatch) -> No
     asyncio.run(asyncio.wait_for(scenario(), timeout=1))
 
 
+def _trusted_linuxdo_capture_probe() -> dict:
+    return {
+        "authenticated": True, "anonymous": False, "status": 200, "format": "json",
+        "same_endpoint": True, "challenged": False,
+    }
+
+
 def test_oauth_capture_auto_finishes_only_with_authenticated_cookie(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
     class FakePage:
         url = "https://linux.do"
 
@@ -1223,6 +1232,10 @@ def test_oauth_capture_auto_finishes_only_with_authenticated_cookie(monkeypatch)
 
         async def title(self) -> str:
             return "Linux.do"
+
+        async def evaluate(self, script):
+            assert script == session.oauth_providers.LINUXDO_SESSION_PROBE_SCRIPT
+            return _trusted_linuxdo_capture_probe()
 
         async def close(self) -> None:
             return None
@@ -1257,6 +1270,7 @@ def test_oauth_capture_auto_finishes_only_with_authenticated_cookie(monkeypatch)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(session.bypass, "launch_camoufox", launch)
+    monkeypatch.setattr(session.bypass, "has_cloudflare_challenge", AsyncMock(return_value=False))
 
     result = asyncio.run(session.capture_oauth_state("linuxdo", wait_for_close=wait_forever))
 
@@ -1307,7 +1321,8 @@ def test_oauth_capture_rejects_anonymous_provider_cookie(monkeypatch) -> None:
 
     assert result["ok"] is False
     assert result["state"] == ""
-    assert "有效认证 Cookie" in result["message"]
+    assert "尚未获得服务端确认" in result["message"]
+    assert "不会覆盖原登录态" in result["message"]
 
 
 @pytest.fixture
@@ -1315,7 +1330,10 @@ def oauth_capture_case(monkeypatch):
     from unittest.mock import AsyncMock
 
     cookies = [{"name": "_t", "value": "test-token", "domain": "linux.do", "path": "/"}]
-    page = SimpleNamespace(goto=AsyncMock(), title=AsyncMock(return_value="Linux DO"), close=AsyncMock())
+    page = SimpleNamespace(
+        url="https://linux.do/", goto=AsyncMock(), title=AsyncMock(return_value="Linux DO"), close=AsyncMock(),
+        evaluate=AsyncMock(return_value=_trusted_linuxdo_capture_probe()),
+    )
     context = SimpleNamespace(
         new_page=AsyncMock(return_value=page), cookies=AsyncMock(return_value=cookies),
         storage_state=AsyncMock(return_value={"cookies": cookies, "origins": []}), close=AsyncMock(),
@@ -1325,6 +1343,7 @@ def oauth_capture_case(monkeypatch):
     guard = AsyncMock()
     monkeypatch.setattr(session.bypass, "launch_camoufox", launch)
     monkeypatch.setattr(session.popups, "setup_popup_guard", guard)
+    monkeypatch.setattr(session.bypass, "has_cloudflare_challenge", AsyncMock(return_value=False))
     return SimpleNamespace(page=page, context=context, browser=browser, launch=launch, guard=guard, messages=[])
 
 
@@ -1397,6 +1416,296 @@ def test_oauth_capture_wait_failure_closes_without_export(oauth_capture_case, mo
     case.browser.close.assert_awaited_once()
 
 
+@pytest.mark.parametrize("probe,expected", [
+    ({"authenticated": False, "anonymous": True, "status": 404, "format": "empty",
+      "same_endpoint": True, "challenged": False}, "anonymous"),
+    ({"authenticated": False, "status": 0, "format": "network_error"}, "network_error"),
+    ({**_trusted_linuxdo_capture_probe(), "challenged": True}, "challenge"),
+    ({**_trusted_linuxdo_capture_probe(), "status": 429}, "rate_limited"),
+    ({**_trusted_linuxdo_capture_probe(), "status": 503}, "server_error"),
+    ({**_trusted_linuxdo_capture_probe(), "status": "200"}, "unexpected_response"),
+    ({**_trusted_linuxdo_capture_probe(), "status": True}, "unexpected_response"),
+    ({**_trusted_linuxdo_capture_probe(), "authenticated": 1}, "unexpected_response"),
+    ({**_trusted_linuxdo_capture_probe(), "same_endpoint": False}, "unexpected_response"),
+    ({**_trusted_linuxdo_capture_probe(), "same_endpoint": None}, "unexpected_response"),
+    ({**_trusted_linuxdo_capture_probe(), "challenged": None}, "unexpected_response"),
+    ({**_trusted_linuxdo_capture_probe(), "format": "html"}, "unexpected_response"),
+    ({"authenticated": True}, "unexpected_response"),
+    (None, "unexpected_response"),
+])
+def test_linuxdo_capture_unconfirmed_cookie_never_exports(oauth_capture_case, probe, expected):
+    case = oauth_capture_case
+    case.page.evaluate.return_value = probe
+    original_snapshot = json.loads(json.dumps(case.context.storage_state.return_value))
+
+    result = asyncio.run(session.capture_oauth_state(
+        "linuxdo", log=case.messages.append, wait_for_close=lambda: None,
+    ))
+
+    assert result["ok"] is False
+    assert result["state"] == ""
+    assert "尚未获得服务端确认" in result["message"]
+    assert "不会覆盖原登录态" in result["message"]
+    assert any(f"（{expected}）" in message for message in case.messages)
+    case.page.evaluate.assert_awaited_once_with(session.oauth_providers.LINUXDO_SESSION_PROBE_SCRIPT)
+    case.context.storage_state.assert_not_awaited()
+    assert case.context.storage_state.return_value == original_snapshot
+    case.page.close.assert_awaited_once()
+    case.context.close.assert_awaited_once()
+    case.browser.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("url", [
+    "http://linux.do/", "https://connect.linux.do/", "https://linux.do.evil.invalid/",
+    "https://github.com/", "https://linux.do:444/", "https://user@linux.do/", "about:blank",
+])
+def test_linuxdo_capture_probe_requires_exact_forum_origin(oauth_capture_case, url):
+    case = oauth_capture_case
+    case.page.url = url
+    assert asyncio.run(session._linuxdo_capture_confirmation(case.page)) == "wrong_origin"
+    case.page.evaluate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("url", ["https://linux.do/latest", "https://linux.do:443/"])
+def test_linuxdo_capture_probe_accepts_forum_origin(oauth_capture_case, url):
+    case = oauth_capture_case
+    case.page.url = url
+    assert asyncio.run(session._linuxdo_capture_confirmation(case.page)) == "authenticated"
+    case.page.evaluate.assert_awaited_once_with(session.oauth_providers.LINUXDO_SESSION_PROBE_SCRIPT)
+
+
+@pytest.mark.parametrize("stage", ["before_probe", "after_probe"])
+def test_linuxdo_capture_checks_current_challenge_before_and_after_probe(oauth_capture_case, monkeypatch, stage):
+    from unittest.mock import AsyncMock
+
+    case = oauth_capture_case
+    challenge = AsyncMock(side_effect=[True] if stage == "before_probe" else [False, True])
+    monkeypatch.setattr(session.bypass, "has_cloudflare_challenge", challenge)
+    result = asyncio.run(session.capture_oauth_state("linuxdo", wait_for_close=lambda: None))
+    assert result["ok"] is False
+    assert result["state"] == ""
+    case.context.storage_state.assert_not_awaited()
+    assert case.page.evaluate.await_count == (0 if stage == "before_probe" else 1)
+
+
+@pytest.mark.parametrize("url,title,expected", [
+    ("https://github.com/", "GitHub", "wrong_origin"),
+    ("https://linux.do/sessions/two-factor", "Linux DO", "challenge"),
+    ("https://linux.do/session/2fa", "Linux DO", "challenge"),
+    ("https://linux.do/u/synthetic-user/preferences/second-factor", "Linux DO", "challenge"),
+    ("https://linux.do/", "Just a moment...", "challenge"),
+])
+def test_linuxdo_capture_rejects_page_changed_during_probe(oauth_capture_case, url, title, expected):
+    case = oauth_capture_case
+
+    async def navigate_during_probe(_script):
+        case.page.url = url
+        case.page.title.return_value = title
+        return _trusted_linuxdo_capture_probe()
+
+    case.page.evaluate.side_effect = navigate_during_probe
+    assert asyncio.run(session._linuxdo_capture_confirmation(case.page)) == expected
+    case.context.storage_state.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path", ["/session/2fa", "/u/synthetic-user/preferences/second-factor"])
+def test_linuxdo_capture_rejects_discourse_two_factor_pages(oauth_capture_case, path):
+    case = oauth_capture_case
+    case.page.url = "https://linux.do" + path
+    result = asyncio.run(session.capture_oauth_state("linuxdo", wait_for_close=lambda: None))
+    assert result["ok"] is False
+    assert result["state"] == ""
+    case.page.evaluate.assert_not_awaited()
+    case.context.storage_state.assert_not_awaited()
+
+
+def test_linuxdo_capture_discussion_of_second_factor_is_not_a_challenge(oauth_capture_case):
+    case = oauth_capture_case
+    case.page.url = "https://linux.do/t/second-factor/123"
+    case.page.title.return_value = "How to configure second-factor"
+    result = asyncio.run(session.capture_oauth_state("linuxdo", wait_for_close=lambda: None))
+    assert result["ok"] is True
+    case.page.evaluate.assert_awaited_once()
+
+
+def test_linuxdo_capture_probe_timeout_and_navigation_error_are_safe(oauth_capture_case):
+    case = oauth_capture_case
+    cancelled = []
+
+    async def hanging_probe(_script):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    case.page.evaluate.side_effect = hanging_probe
+    reason = asyncio.run(session._linuxdo_capture_confirmation(case.page, timeout=0.01))
+    assert reason == "timeout"
+    assert cancelled == [True]
+    case.page.evaluate.side_effect = RuntimeError("synthetic-navigation-token-secret")
+    assert asyncio.run(session._linuxdo_capture_confirmation(case.page)) == "network_error"
+
+
+def test_linuxdo_capture_waits_for_server_then_exports_current_snapshot(oauth_capture_case, monkeypatch):
+    case = oauth_capture_case
+    probe_times = []
+    clock = [0.0]
+    sleep_delays = []
+    original_sleep = asyncio.sleep
+    old_snapshot = case.context.storage_state.return_value
+    confirmed_snapshot = {
+        "cookies": [{"name": "_t", "value": "confirmed-session", "domain": "linux.do", "path": "/"}],
+        "origins": [],
+    }
+
+    async def probe(_script):
+        probe_times.append(clock[0])
+        case.page.close.assert_not_awaited()
+        case.browser.close.assert_not_awaited()
+        case.context.storage_state.assert_not_awaited()
+        if len(probe_times) == 1:
+            return {"authenticated": False, "anonymous": True, "status": 404, "format": "empty",
+                    "same_endpoint": True, "challenged": False}
+        case.context.cookies.return_value = confirmed_snapshot["cookies"]
+        case.context.storage_state.return_value = confirmed_snapshot
+        return _trusted_linuxdo_capture_probe()
+
+    async def fast_sleep(delay):
+        sleep_delays.append(delay)
+        clock[0] += delay
+        await original_sleep(0)
+
+    async def keep_open():
+        await asyncio.Event().wait()
+
+    case.page.evaluate.side_effect = probe
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(session.asyncio, "sleep", fast_sleep)
+    result = asyncio.run(session.capture_oauth_state(
+        "linuxdo", log=case.messages.append, wait_for_close=keep_open,
+    ))
+
+    assert result["ok"] is True
+    assert "服务端确认" in result["message"]
+    assert state.decode_state(result["state"]) == confirmed_snapshot
+    assert old_snapshot["cookies"][0]["value"] == "test-token"
+    assert len(probe_times) == 2
+    assert probe_times[1] - probe_times[0] >= 2
+    assert sleep_delays
+    assert any("Cookie 已出现，等待服务端确认" in message for message in case.messages)
+    assert any("会话已获服务端确认，正在导出" in message for message in case.messages)
+    case.context.storage_state.assert_awaited_once()
+    case.browser.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_linuxdo_capture_finish_during_probe_requires_server_confirmation(oauth_capture_case, confirmed):
+    case = oauth_capture_case
+
+    async def scenario():
+        finish = asyncio.Event()
+        finish_observed = asyncio.Event()
+
+        async def finish_capture():
+            await finish.wait()
+            finish_observed.set()
+
+        async def probe(_script):
+            case.browser.close.assert_not_awaited()
+            finish.set()
+            await finish_observed.wait()
+            return {**_trusted_linuxdo_capture_probe(), "authenticated": confirmed}
+
+        case.page.evaluate.side_effect = probe
+        return await session.capture_oauth_state("linuxdo", wait_for_close=finish_capture)
+
+    result = asyncio.run(scenario())
+    assert result["ok"] is confirmed
+    assert bool(result["state"]) is confirmed
+    assert case.context.storage_state.await_count == int(confirmed)
+    case.page.evaluate.assert_awaited_once()
+    case.browser.close.assert_awaited_once()
+
+
+def test_linuxdo_capture_sync_finish_can_confirm(oauth_capture_case):
+    case = oauth_capture_case
+    result = asyncio.run(session.capture_oauth_state("linuxdo", wait_for_close=lambda: None))
+    assert result["ok"] is True
+    case.page.evaluate.assert_awaited_once_with(session.oauth_providers.LINUXDO_SESSION_PROBE_SCRIPT)
+    case.context.storage_state.assert_awaited_once()
+
+
+@pytest.mark.parametrize("during", ["probe", "snapshot"])
+def test_linuxdo_capture_deleted_cookie_never_reports_success(oauth_capture_case, during):
+    case = oauth_capture_case
+
+    async def probe(_script):
+        if during == "probe":
+            case.context.cookies.return_value = []
+        else:
+            case.context.storage_state.return_value = {"cookies": [], "origins": []}
+        return _trusted_linuxdo_capture_probe()
+
+    case.page.evaluate.side_effect = probe
+    result = asyncio.run(session.capture_oauth_state(
+        "linuxdo", log=case.messages.append, wait_for_close=lambda: None,
+    ))
+    assert result["ok"] is False
+    assert result["state"] == ""
+    assert "不会覆盖原登录态" in result["message"]
+    assert not any("捕获成功" in message for message in case.messages)
+    assert case.context.storage_state.await_count == int(during == "snapshot")
+
+
+def test_linuxdo_capture_diagnostics_never_include_untrusted_probe_fields(oauth_capture_case):
+    case = oauth_capture_case
+    case.page.evaluate.return_value = {
+        "authenticated": False, "status": 200, "format": "synthetic-format-secret",
+        "body": "synthetic-body-secret", "token": "synthetic-token-secret", "user_id": 99999999,
+        "reason": "synthetic-reason-secret",
+    }
+    result = asyncio.run(session.capture_oauth_state(
+        "linuxdo", log=case.messages.append, wait_for_close=lambda: None,
+    ))
+    diagnostics = json.dumps([result, case.messages], ensure_ascii=False)
+    assert "synthetic-" not in diagnostics
+    assert "99999999" not in diagnostics
+    assert "unexpected_response" in diagnostics
+    case.context.storage_state.assert_not_awaited()
+
+
+def test_linuxdo_capture_cancellation_releases_resources(oauth_capture_case):
+    case = oauth_capture_case
+    probe_cancelled = []
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def probe(_script):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                probe_cancelled.append(True)
+
+        async def keep_open():
+            await asyncio.Event().wait()
+
+        case.page.evaluate.side_effect = probe
+        capture = asyncio.create_task(session.capture_oauth_state("linuxdo", wait_for_close=keep_open))
+        await started.wait()
+        capture.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await capture
+
+    asyncio.run(scenario())
+    assert probe_cancelled == [True]
+    case.context.storage_state.assert_not_awaited()
+    case.page.close.assert_awaited_once()
+    case.context.close.assert_awaited_once()
+    case.browser.close.assert_awaited_once()
+
+
 def _via_github_shared_state() -> str:
     """共享快照里同时存在 GitHub 身份与一条过期的论坛 Cookie。"""
     return state.encode_state({
@@ -1414,7 +1723,8 @@ def linuxdo_via_github_case(monkeypatch):
 
     forum_cookies = [{"name": "_t", "value": "fresh-forum-token", "domain": "linux.do", "path": "/"}]
     page = SimpleNamespace(
-        url="https://linux.do/login", title=AsyncMock(return_value="Linux DO"), close=AsyncMock()
+        url="https://linux.do/login", title=AsyncMock(return_value="Linux DO"), close=AsyncMock(),
+        evaluate=AsyncMock(return_value=_trusted_linuxdo_capture_probe()),
     )
     entry = SimpleNamespace(click=AsyncMock())
     page.wait_for_selector = AsyncMock(return_value=entry)
@@ -1428,6 +1738,7 @@ def linuxdo_via_github_case(monkeypatch):
     launch = AsyncMock(return_value=(browser, context))
     monkeypatch.setattr(session.bypass, "launch_camoufox", launch)
     monkeypatch.setattr(session.bypass, "solve_cloudflare", AsyncMock(return_value=True))
+    monkeypatch.setattr(session.bypass, "has_cloudflare_challenge", AsyncMock(return_value=False))
     monkeypatch.setattr(session, "_safe_goto", AsyncMock(return_value=True))
     monkeypatch.setattr(session.popups, "setup_popup_guard", AsyncMock())
     return SimpleNamespace(
@@ -1507,7 +1818,10 @@ def test_oauth_capture_linuxdo_via_github_clicks_authorize_then_exports(
 
     case.context.cookies = AsyncMock(side_effect=cookies)
     case.page.url = "https://github.com/login/oauth/authorize?client_id=synthetic"
-    authorize = SimpleNamespace(is_visible=AsyncMock(return_value=True), click=AsyncMock())
+    async def return_to_forum(**_kwargs):
+        case.page.url = "https://linux.do/"
+
+    authorize = SimpleNamespace(is_visible=AsyncMock(return_value=True), click=AsyncMock(side_effect=return_to_forum))
     case.page.query_selector = AsyncMock(return_value=authorize)
     original_sleep = asyncio.sleep
 
@@ -1535,6 +1849,77 @@ def test_oauth_capture_ignores_github_state_for_other_provider(linuxdo_via_githu
     assert result["ok"] is False
     case.entry.click.assert_not_awaited()
     case.context.add_cookies.assert_not_awaited()
+
+
+@pytest.mark.parametrize("verdict", ["anonymous", "unknown", "challenge", "two_factor"])
+def test_linuxdo_capture_via_github_requires_server_confirmation(linuxdo_via_github_case, monkeypatch, verdict):
+    from unittest.mock import AsyncMock
+
+    case = linuxdo_via_github_case
+    if verdict == "anonymous":
+        case.page.evaluate.return_value = {
+            "authenticated": False, "anonymous": True, "status": 404, "format": "empty",
+            "same_endpoint": True, "challenged": False,
+        }
+    elif verdict == "unknown":
+        case.page.evaluate.return_value = {"authenticated": False, "status": 0, "format": "network_error"}
+    elif verdict == "challenge":
+        monkeypatch.setattr(session.bypass, "has_cloudflare_challenge", AsyncMock(return_value=True))
+    else:
+        case.page.url = "https://linux.do/session/2fa"
+    original_login = session._linuxdo_login_via_github
+    original_sleep = asyncio.sleep
+
+    async def bounded_login(page, context, log):
+        return await original_login(page, context, log, timeout=0.08)
+
+    async def fast_sleep(delay):
+        await original_sleep(min(delay, 0.005))
+
+    monkeypatch.setattr(session, "_linuxdo_login_via_github", bounded_login)
+    monkeypatch.setattr(session.asyncio, "sleep", fast_sleep)
+    result = asyncio.run(session.capture_oauth_state(
+        "linuxdo", github_state=_via_github_shared_state(), log=case.messages.append,
+    ))
+    assert result["ok"] is False
+    assert result["state"] == ""
+    assert "服务端确认" in result["message"]
+    assert case.page.evaluate.await_count == (0 if verdict in {"challenge", "two_factor"} else 1)
+    case.context.storage_state.assert_not_awaited()
+    case.browser.close.assert_awaited_once()
+
+
+def test_linuxdo_capture_via_github_waits_for_confirmed_response(linuxdo_via_github_case):
+    case = linuxdo_via_github_case
+    times = []
+
+    async def probe(_script):
+        times.append(time.monotonic())
+        case.browser.close.assert_not_awaited()
+        case.context.storage_state.assert_not_awaited()
+        if len(times) == 1:
+            return {"authenticated": False, "status": 0, "format": "network_error"}
+        return _trusted_linuxdo_capture_probe()
+
+    case.page.evaluate.side_effect = probe
+    result = asyncio.run(session.capture_oauth_state("linuxdo", github_state=_via_github_shared_state()))
+    assert result["ok"] is True
+    assert len(times) == 2
+    assert times[1] - times[0] >= 2
+    case.context.storage_state.assert_awaited_once()
+
+
+def test_linuxdo_capture_via_github_does_not_ignore_initial_challenge(linuxdo_via_github_case, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    case = linuxdo_via_github_case
+    monkeypatch.setattr(session.bypass, "solve_cloudflare", AsyncMock(return_value=False))
+    with pytest.raises(session.BrowserSessionError, match="人机验证未通过"):
+        asyncio.run(session.capture_oauth_state("linuxdo", github_state=_via_github_shared_state()))
+    case.entry.click.assert_not_awaited()
+    case.page.evaluate.assert_not_awaited()
+    case.context.storage_state.assert_not_awaited()
+    case.browser.close.assert_awaited_once()
 
 
 @pytest.fixture
@@ -5109,7 +5494,8 @@ def test_site_oauth_entry_waits_for_frontend_status_before_click(monkeypatch):
     order = []
     locator = SimpleNamespace(count=AsyncMock(return_value=1), is_visible=AsyncMock(return_value=True))
     locator.first = locator
-    page = SimpleNamespace(url="https://site.invalid/login", locator=lambda _selector: locator)
+    page = SimpleNamespace(url="https://site.invalid/login", locator=lambda _selector: locator,
+                           content=AsyncMock(return_value="<html><button>Login</button></html>"))
 
     async def wait(*_args, **_kwargs):
         order.append("wait")
@@ -5128,5 +5514,186 @@ def test_site_oauth_entry_waits_for_frontend_status_before_click(monkeypatch):
     result = asyncio.run(oauth_flow.click_site_oauth_entry(page, "https://site.invalid", get_oauth_provider("github")))
     assert result is page
     assert order == ["wait", "click"]
+
+
+_OAUTH_V2_WAF = (
+    '<html><script src="aliyunCaptcha/AliyunCaptcha.js"></script>'
+    '<script>var CF_APP_WAF = {}; initCaptcha();</script><div id="traceid">private-trace</div></html>'
+)
+
+
+@pytest.mark.parametrize("solver_result", [False, True])
+def test_oauth_initial_waf_stops_before_entry_client_and_state(oauth_navigation_case, monkeypatch, solver_result):
+    from unittest.mock import AsyncMock
+    from browser import waf
+
+    case = oauth_navigation_case
+    case.page.content = AsyncMock(return_value=_OAUTH_V2_WAF)
+    solver = AsyncMock(return_value=solver_result)
+    state = AsyncMock(return_value=("private-state", "ok"))
+    monkeypatch.setattr(case.module, "is_waf_html", waf.is_waf_html)
+    monkeypatch.setattr(case.module, "solve_waf", solver)
+    monkeypatch.setattr(case.module, "fetch_oauth_state", state)
+    logs = []
+    deadline = time.monotonic() + 10
+    result = asyncio.run(case.module.trigger_oauth(
+        case.page, "https://site.invalid", "linuxdo", logs.append, require_fresh=True, deadline=deadline,
+    ))
+    assert result["waf_challenge"] and result["stage"] == "site_entry_waf"
+    assert result["waf_diagnostics"] == {
+        "stage": "site_entry_waf", "kind": "slider", "reason": "challenge_unresolved",
+    }
+    assert not result["landed_back"] and not result.get("waf_blocked")
+    solver.assert_awaited_once()
+    assert solver.await_args.kwargs["deadline"] == deadline
+    case.entry.assert_not_awaited()
+    case.client.assert_not_awaited()
+    state.assert_not_awaited()
+    case.page.goto.assert_not_awaited()
+    assert "private-trace" not in str(result) + str(logs)
+
+
+@pytest.mark.parametrize("target", ["/login", "/register", ""])
+@pytest.mark.parametrize("navigation_error", [False, True])
+def test_oauth_navigation_waf_stops_before_click_or_state(oauth_navigation_case, monkeypatch, target, navigation_error):
+    from unittest.mock import AsyncMock, Mock
+    from browser import waf
+
+    case = oauth_navigation_case
+    root = "https://site.invalid"
+
+    async def navigate(url, **_kwargs):
+        case.page.navigate(url)
+        if navigation_error and url == root + target:
+            raise RuntimeError("navigation interrupted")
+
+    case.page.goto.side_effect = navigate
+    case.page.content = AsyncMock(side_effect=lambda: _OAUTH_V2_WAF if case.page.url == root + target else "<html>Login</html>")
+    locator = SimpleNamespace(count=AsyncMock(return_value=0))
+    locator.first = locator
+    case.page.locator = Mock(return_value=locator)
+    state = AsyncMock(return_value=("private-state", "ok"))
+    click = AsyncMock()
+    solver = AsyncMock(return_value=False)
+    monkeypatch.setattr(case.module, "is_waf_html", waf.is_waf_html)
+    monkeypatch.setattr(case.module, "solve_waf", solver)
+    monkeypatch.setattr(case.module, "click_site_oauth_entry", case.frontend_function)
+    monkeypatch.setattr(case.module, "fetch_oauth_state", state)
+    monkeypatch.setattr(case.module, "maybe_click_with_popup", click)
+    monkeypatch.setattr(case.module, "wait_for_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(case.module.popups, "dismiss_popups", AsyncMock(return_value=0))
+    result = asyncio.run(case.module.trigger_oauth(case.page, root, "linuxdo", require_fresh=True))
+    assert result["waf_challenge"] and result["stage"] == "site_entry_waf"
+    assert not result.get("waf_blocked") and not result["landed_back"]
+    assert case.page.goto.await_args.args[0] == root + target
+    solver.assert_awaited_once()
+    click.assert_not_awaited()
+    case.client.assert_not_awaited()
+    state.assert_not_awaited()
+
+
+@pytest.mark.parametrize("navigation_error", [False, True])
+def test_oauth_panel_navigation_waf_stops_further_entry_search(oauth_navigation_case, monkeypatch, navigation_error):
+    from unittest.mock import AsyncMock
+    from browser import waf
+
+    case = oauth_navigation_case
+    case.page.content = AsyncMock(return_value="<html>Login</html>")
+    case.page.wait_for_load_state = AsyncMock()
+    empty = SimpleNamespace(count=AsyncMock(return_value=0))
+    empty.first = empty
+
+    async def switch(**_kwargs):
+        case.page.navigate("https://site.invalid/register")
+        case.page.content.return_value = _OAUTH_V2_WAF
+        if navigation_error:
+            raise TimeoutError("navigation interrupted")
+
+    toggle = SimpleNamespace(count=AsyncMock(return_value=1), is_visible=AsyncMock(return_value=True),
+                             click=AsyncMock(side_effect=switch))
+    toggle.first = toggle
+    case.page.locator = lambda selector: toggle if selector in case.module.SITE_OAUTH_TOGGLE_SELECTORS else empty
+    click = AsyncMock()
+    monkeypatch.setattr(case.module, "is_waf_html", waf.is_waf_html)
+    monkeypatch.setattr(case.module, "solve_waf", AsyncMock(return_value=False))
+    monkeypatch.setattr(case.module, "click_site_oauth_entry", case.frontend_function)
+    monkeypatch.setattr(case.module, "maybe_click_with_popup", click)
+    monkeypatch.setattr(case.module, "wait_for_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(case.module, "_oauth_sleep", AsyncMock())
+    monkeypatch.setattr(case.module.popups, "dismiss_popups", AsyncMock(return_value=0))
+    result = asyncio.run(case.module.trigger_oauth(case.page, "https://site.invalid", "linuxdo", require_fresh=True))
+    assert result["waf_challenge"] and not result["landed_back"]
+    toggle.click.assert_awaited_once()
+    case.page.goto.assert_awaited_once()
+    click.assert_not_awaited()
+    case.client.assert_not_awaited()
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+def test_oauth_callback_waf_preserves_handoff_for_server_confirmation(oauth_navigation_case, monkeypatch, cleared):
+    from unittest.mock import AsyncMock
+    from browser import waf
+
+    case = oauth_navigation_case
+    case.page.content = AsyncMock(return_value="<html>Login</html>")
+
+    async def frontend(*_args, **_kwargs):
+        case.page.navigation_request(
+            "https://connect.linux.do/oauth2/authorize?client_id=public&state=new&"
+            "redirect_uri=https%3A%2F%2Fsite.invalid%2Fapi%2Foauth%2Flinuxdo",
+        )
+        case.page.navigate("https://site.invalid/api/oauth/linuxdo?code=new&state=new")
+        case.page.content.return_value = _OAUTH_V2_WAF
+        return case.page
+
+    async def solve(*_args, **_kwargs):
+        if cleared:
+            case.page.content.return_value = "<html>Account</html>"
+        return True
+
+    handoff = case.module.OAuthCallbackHandoff()
+    solver = AsyncMock(side_effect=solve)
+    case.entry.side_effect = frontend
+    monkeypatch.setattr(case.module, "is_waf_html", waf.is_waf_html)
+    monkeypatch.setattr(case.module, "solve_waf", solver)
+    deadline = time.monotonic() + 10
+    result = asyncio.run(case.module.trigger_oauth(
+        case.page, "https://site.invalid", "linuxdo", require_fresh=True,
+        deadline=deadline, callback_handoff=handoff,
+    ))
+    # 已有合法回调仍交给调用方确认服务端会话；WAF 本身不能截断 handoff。
+    assert result["landed_back"] and result["fresh_authorization"]
+    assert not result.get("waf_challenge") and not result.get("waf_blocked")
+    assert result["stage"] == "landed"
+    assert handoff.valid and handoff.page is case.page
+    assert not handoff.forwarded and not handoff.consumed
+    solver.assert_awaited_once()
+    assert solver.await_args.kwargs["deadline"] == deadline
+    case.client.assert_not_awaited()
+    case.page.goto.assert_not_awaited()
+    handoff.close()
+
+
+def test_oauth_waf_timeout_keeps_verification_attribution(oauth_navigation_case, monkeypatch):
+    from unittest.mock import AsyncMock
+    from browser import waf
+    from login.oauth import _oauth_error
+
+    case = oauth_navigation_case
+    case.page.content = AsyncMock(return_value=_OAUTH_V2_WAF)
+
+    async def stalled(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(case.module, "is_waf_html", waf.is_waf_html)
+    monkeypatch.setattr(case.module, "solve_waf", stalled)
+    result = asyncio.run(case.module.trigger_oauth(
+        case.page, "https://site.invalid", "linuxdo", deadline=time.monotonic() + 0.03,
+    ))
+    assert result["waf_challenge"] and result["timeout_stage"] == "site_entry_waf"
+    assert result["waf_diagnostics"]["reason"] == "deadline_exceeded"
+    assert _oauth_error("linuxdo", "configured", result).reason == "need_verification"
+    case.entry.assert_not_awaited()
+    case.client.assert_not_awaited()
 
 

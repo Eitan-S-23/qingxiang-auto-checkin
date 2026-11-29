@@ -175,3 +175,28 @@ def test_cookie_jar_mode_gets_waf_cookie_in_jar(monkeypatch):
     assert client.get("/api/user/self")["data"]["id"] == 7
     assert _cookies(opener.sent[1])["acw_sc__v2"] == esa.acw_sc_v2(ARG1)
     assert "cookie" not in {k.lower() for k in client.headers}
+
+
+@pytest.mark.parametrize("body, expected", [
+    ('<html><script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>'
+     '<script>var CF_APP_WAF = {}; initCaptcha();</script><div id="captcha-element"></div>'
+     '<div id="traceid"></div></html>', "slider"),
+    ('<html><script>var aliyun_waf = {}; initAliyunCaptcha();</script></html>', "slider"),
+    ('<html><div id="aliyunCaptcha-sliding-wrapper"></div></html>', "slider"),
+    ("<html><div id='aliyunCaptcha-sliding-body'><span id='aliyunCaptcha-sliding-slider'></span></div></html>",
+     "slider"),
+    ('<html><script src="https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js"></script>'
+     '<button>Login</button><div id="captcha-element"></div></html>', "html"),
+    ('<html><script>initAliyunCaptcha(); var requestInfo = {};</script><div id="traceid"></div></html>', "html"),
+])
+def test_aliyun_v2_requires_waf_context_or_mounted_slider(body, expected):
+    assert esa.challenge_kind(body) == expected
+    assert esa.solve_acw_challenge(body) == ""
+    assert not esa.is_esa_challenge(200, "", body)
+
+
+def test_http_aliyun_v2_does_not_retry_with_acw_cookie(monkeypatch):
+    body = '<html><script>var CF_APP_WAF = {}; initAliyunCaptcha();</script></html>'
+    client, opener = _client(monkeypatch, [(body, [])])
+    assert client.get("/api/user/self", raw=True) == body
+    assert len(opener.sent) == 1

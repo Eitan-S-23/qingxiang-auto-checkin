@@ -89,6 +89,8 @@ _GITHUB_ENTRY_SELECTORS = (
     'form[action="/auth/github"] button',
 )
 _LINUXDO_LOGIN_URL = "https://linux.do/login"
+_LINUXDO_CAPTURE_PROBE_SECONDS = 12.0
+_LINUXDO_CAPTURE_PROBE_INTERVAL = 2.0
 #: 认证 Cookie 已出现但页面仍停在干预页时的等待上限：GitHub 完成 2FA 后
 #: 页面通常一两秒内跳走；给足余量，避免导航慢时误判。
 _CHALLENGE_SETTLE_SECONDS = 15.0
@@ -229,8 +231,8 @@ async def capture_oauth_state(
 
     默认由人工在有头浏览器里登录。linux.do 额外支持用 ``github_state``（已捕获的
     GitHub 共享登录态）自动登录一次——linux.do 本身允许 GitHub 登录，因此不必再让
-    人工在论坛输入账号。两条路径都只接受 provider 的真实认证 Cookie，失败时不保存、
-    不覆盖原登录态。
+    人工在论坛输入账号。两条路径都只接受 provider 的真实认证 Cookie，LinuxDO 还须
+    由只读会话接口确认；失败时不保存、不覆盖原登录态。
     """
     from .service import BrowserService
 
@@ -267,7 +269,12 @@ async def capture_oauth_state(
                 )
 
             if not authenticated:
-                msg = f"未检测到 {provider.key} 有效认证 Cookie，请确认登录成功后重试。"
+                msg = (
+                    "linuxdo 登录尚未获得服务端确认；请完成登录和验证后重新捕获。"
+                    "本次不保存，不会覆盖原登录态。"
+                    if provider.key == "linuxdo"
+                    else f"未检测到 {provider.key} 有效认证 Cookie，请确认登录成功后重试。"
+                )
                 log(msg)
                 return {"ok": False, "message": msg, "state": "", "username": "", "provider": provider.key}
 
@@ -277,6 +284,8 @@ async def capture_oauth_state(
             except Exception:
                 pass
             hit = _human_challenge_evidence(_page_url(page), title)
+            if not hit and provider.key == "linuxdo" and _linuxdo_capture_challenge(page, title):
+                hit = "LinuxDO 两步验证/人机验证"
             if hit:
                 msg = (
                     f"{provider.key} 登录尚未真正完成：当前仍停在两步验证/人机验证页面（{hit}）。"
@@ -286,15 +295,25 @@ async def capture_oauth_state(
                 return {"ok": False, "message": msg, "state": "", "username": "", "provider": provider.key}
 
             storage_state_dict = await _safe_storage_state(context, log)
-            encoded_state = state.encode_state(storage_state_dict)
             cookies = storage_state_dict.get("cookies", [])
+            if not provider.has_authenticated_state(cookies):
+                msg = (
+                    f"{provider.key} 导出快照中已无有效认证 Cookie；"
+                    "本次不保存，不会覆盖原登录态。"
+                )
+                log(msg)
+                return {"ok": False, "message": msg, "state": "", "username": "", "provider": provider.key}
+            encoded_state = state.encode_state(storage_state_dict)
             domains = {str(c.get("domain", "")).lstrip(".") for c in cookies if c.get("domain")}
             username = title
 
             log(f"{provider.key} 登录态捕获成功，域名：{','.join(sorted(domains))}")
             return {
                 "ok": True,
-                "message": f"{provider.key} 登录态捕获成功",
+                "message": (
+                    "linuxdo 登录态已获服务端确认并捕获"
+                    if provider.key == "linuxdo" else f"{provider.key} 登录态捕获成功"
+                ),
                 "state": encoded_state,
                 "username": username,
                 "provider": provider.key,
@@ -310,10 +329,86 @@ async def capture_oauth_state(
         await service.aclose()
 
 
+def _linuxdo_capture_origin(page: Any) -> bool:
+    """捕获只在论坛本身验证，不向 connect 子域或相似域发送会话请求。"""
+    try:
+        parsed = urlsplit(_page_url(page))
+        return (
+            parsed.scheme == "https" and parsed.hostname == "linux.do"
+            and parsed.port in (None, 443) and parsed.username is None and parsed.password is None
+        )
+    except ValueError:
+        return False
+
+
+def _linuxdo_capture_challenge(page: Any, title: str) -> bool:
+    if _human_challenge_evidence(_page_url(page), title) or "just a moment" in title.casefold():
+        return True
+    path = urlsplit(_page_url(page)).path.rstrip("/")
+    if path == "/session/2fa" or path.startswith("/session/2fa/"):
+        return True
+    parts = path.strip("/").split("/")
+    return len(parts) == 4 and parts[0] == "u" and parts[2:] == ["preferences", "second-factor"]
+
+
+async def _linuxdo_capture_confirmation(
+    page: Any, *, timeout: float = _LINUXDO_CAPTURE_PROBE_SECONDS,
+) -> str:
+    """有界只读服务端确认；仅返回固定诊断枚举，不返回正文、Cookie 或用户资料。"""
+    async def probe() -> str:
+        if not _linuxdo_capture_origin(page):
+            return "wrong_origin"
+        title = (await page.title()) or ""
+        if _linuxdo_capture_challenge(page, title):
+            return "challenge"
+        if await bypass.has_cloudflare_challenge(page):
+            return "challenge"
+        result = await page.evaluate(oauth_providers.LINUXDO_SESSION_PROBE_SCRIPT)
+        # 请求期间可能发生导航；已离开论坛或回到验证页时不能沿用旧页面的答复。
+        if not _linuxdo_capture_origin(page):
+            return "wrong_origin"
+        title = (await page.title()) or ""
+        if _linuxdo_capture_challenge(page, title):
+            return "challenge"
+        if await bypass.has_cloudflare_challenge(page):
+            return "challenge"
+        if not _linuxdo_capture_origin(page):
+            return "wrong_origin"
+        if not isinstance(result, dict):
+            return "unexpected_response"
+        status = result.get("status")
+        status = status if type(status) is int and 0 <= status <= 599 else 0
+        if result.get("challenged") is True:
+            return "challenge"
+        if result.get("format") in {"wrong_origin", "timeout", "network_error"}:
+            return result["format"]
+        if status == 429:
+            return "rate_limited"
+        if status >= 500:
+            return "server_error"
+        if (
+            result.get("authenticated") is True and 200 <= status < 300
+            and result.get("same_endpoint") is True and result.get("challenged") is False
+            and result.get("format") == "json" and result.get("anonymous") is not True
+        ):
+            return "authenticated"
+        if result.get("anonymous") is True and result.get("same_endpoint") is True:
+            return "anonymous"
+        return "unexpected_response"
+
+    try:
+        return await asyncio.wait_for(probe(), timeout=min(_LINUXDO_CAPTURE_PROBE_SECONDS, max(0.0, timeout)))
+    except asyncio.TimeoutError:
+        return "timeout"
+    except Exception:
+        # 导航销毁执行上下文、网络或页面读取失败都不能推断为已登录。
+        return "network_error"
+
+
 async def _capture_provider_state_interactively(
     provider: Any, page: Any, context: Any, log: LogFn, wait_for_close: Any,
 ) -> bool:
-    """人工捕获：打开 provider 页面，直到出现真实认证 Cookie 或窗口被关闭。"""
+    """人工捕获：LinuxDO 须服务端确认，其余 provider 保持认证 Cookie 判据。"""
     log(f"正在打开 {provider.capture_url} ...")
     # 人工窗口只需等首个响应，不要因页面资源/验证脚本迟迟不结束而重新导航、
     # 重置正在进行的验证。导航失败必须明确报错，不能留一个空白窗口等待登录。
@@ -342,9 +437,35 @@ async def _capture_provider_state_interactively(
 
     try:
         settle_deadline: float | None = None
+        next_probe_at = 0.0
+        cookie_seen = False
+        last_confirmation = ""
         while True:
+            finishing = close_task is None or close_task.done()
+            if provider.key == "linuxdo" and finishing and close_task is not None:
+                close_task.result()
             authenticated = provider.has_authenticated_state(await context.cookies())
-            if authenticated:
+            if authenticated and provider.key == "linuxdo":
+                if not cookie_seen:
+                    log("linuxdo 认证 Cookie 已出现，等待服务端确认；请保留窗口完成登录和验证…")
+                    cookie_seen = True
+                if finishing or time.monotonic() >= next_probe_at:
+                    # 完成按钮允许最后一次严格确认，同时保持探测间隔，避免连发接口。
+                    if finishing and time.monotonic() < next_probe_at:
+                        await asyncio.sleep(next_probe_at - time.monotonic())
+                    confirmation = await _linuxdo_capture_confirmation(page)
+                    next_probe_at = time.monotonic() + _LINUXDO_CAPTURE_PROBE_INTERVAL
+                    if close_task is not None and close_task.done():
+                        close_task.result()
+                    if confirmation == "authenticated":
+                        if provider.has_authenticated_state(await context.cookies()):
+                            log("linuxdo 会话已获服务端确认，正在导出登录态...")
+                            return True
+                        confirmation = "missing_cookie"
+                    if confirmation != last_confirmation:
+                        log(f"linuxdo 尚未获得服务端确认（{confirmation}），保留窗口等待登录和验证…")
+                        last_confirmation = confirmation
+            elif authenticated:
                 # GitHub 在两步验证提交后就下发认证 Cookie，页面随后才重定向；
                 # 导航期间标题/地址仍指向验证页，立即导出会被外层检查误判为
                 # 「登录未完成」。等页面跳离验证页（最多 _CHALLENGE_SETTLE_SECONDS）
@@ -369,7 +490,7 @@ async def _capture_provider_state_interactively(
                     close_task.result()
                 # 有 Cookie 但停在验证页时返回 True：外层会用页面证据给出
                 # 「两步验证/人机验证」的明确失败原因，而不是笼统的未检测到。
-                return authenticated
+                return authenticated if provider.key != "linuxdo" else False
             await asyncio.sleep(0.4)
     finally:
         if close_task is not None and not close_task.done():
@@ -383,7 +504,7 @@ async def _capture_provider_state_interactively(
 async def _linuxdo_login_via_github(
     page: Any, context: Any, log: LogFn, *, timeout: float = 180.0,
 ) -> bool:
-    """用已安装的 GitHub 共享登录态登录 linux.do，返回是否拿到论坛认证 Cookie。
+    """用已安装的 GitHub 共享登录态登录 linux.do，直到服务端确认论坛会话。
 
     只做「打开登录页 → 点 GitHub 入口 → 必要时批准授权 → 等回跳」：不发密码、
     不提交 OTP、不切换 GitHub 身份。GitHub 态失效时明确报错，让用户重新捕获
@@ -425,15 +546,30 @@ async def _linuxdo_login_via_github(
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, float(timeout))
+    next_probe_at = 0.0
+    cookie_seen = False
+    last_confirmation = ""
     while loop.time() < deadline:
         await asyncio.sleep(0.4)
         if provider.has_authenticated_state(await context.cookies()):
-            log("已通过 GitHub 取得 linux.do 认证 Cookie，正在导出登录态...")
-            return True
+            if not cookie_seen:
+                log("已通过 GitHub 取得 linux.do 认证 Cookie，等待服务端确认…")
+                cookie_seen = True
+            if loop.time() >= next_probe_at:
+                confirmation = await _linuxdo_capture_confirmation(page, timeout=deadline - loop.time())
+                next_probe_at = loop.time() + _LINUXDO_CAPTURE_PROBE_INTERVAL
+                if confirmation == "authenticated" and loop.time() < deadline:
+                    if provider.has_authenticated_state(await context.cookies()):
+                        log("linuxdo 会话已获服务端确认，正在导出登录态...")
+                        return True
+                    confirmation = "missing_cookie"
+                if confirmation != last_confirmation:
+                    log(f"linuxdo 尚未获得服务端确认（{confirmation}），等待登录和验证…")
+                    last_confirmation = confirmation
         host = _trusted_host(_page_url(page))
         if host == "github.com" or host.endswith(".github.com"):
             await _approve_github_authorization(page, log)
-    log("GitHub 登录 linux.do 未在预期时间内跳回论坛，未保存或覆盖原登录态。")
+    log("GitHub 登录 linux.do 未在预期时间内获得服务端确认，未保存或覆盖原登录态。")
     return False
 
 

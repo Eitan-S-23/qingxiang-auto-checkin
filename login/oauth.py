@@ -964,7 +964,7 @@ async def _confirm_after_relogin(
 def _oauth_error(provider: str, account: str, link: dict[str, Any]) -> TaskError:
     """按实际失败阶段归因；不从「遇到 CF」推断出口 IP 信誉或暴露授权 URL。"""
     flags = (
-        "landed_back", "fresh_authorization", "need_human", "cloudflare", "waf_blocked",
+        "landed_back", "fresh_authorization", "need_human", "cloudflare", "waf_blocked", "waf_challenge",
         "provider_session_present", "client_id_missing", "driver_crashed", "clicked",
         "intermediate_clicked", "popup", "callback_observed",
     )
@@ -999,6 +999,19 @@ def _oauth_error(provider: str, account: str, link: dict[str, Any]) -> TaskError
                 safe_cf[key] = value
     if safe_cf:
         safe["cf_diagnostics"] = safe_cf
+    safe_waf: dict[str, str] = {}
+    waf_diagnostics = link.get("waf_diagnostics")
+    if isinstance(waf_diagnostics, dict):
+        for key, allowed in (
+            ("stage", {"site_entry_waf", "callback_waf"}),
+            ("kind", {"acw", "slider", "cloudflare", "html", "unknown"}),
+            ("reason", {"challenge_unresolved", "deadline_exceeded", "solver_failed"}),
+        ):
+            value = waf_diagnostics.get(key)
+            if isinstance(value, str) and value in allowed:
+                safe_waf[key] = value
+        if safe_waf:
+            safe["waf_diagnostics"] = safe_waf
     navigation = link.get("navigation")
     safe_navigation: dict[str, Any] = {}
     if isinstance(navigation, dict):
@@ -1039,6 +1052,12 @@ def _oauth_error(provider: str, account: str, link: dict[str, Any]) -> TaskError
             f"{'，' + hint if hint else ''}），需要站点管理员修复应用授权配置；"
             "本次未完成签到，保留旧认证信息。",
             reason="oauth_client_rejected", data=data,
+        )
+    if link.get("waf_challenge"):
+        stage = safe_waf.get("stage", "site_entry_waf")
+        return VerificationRequired(
+            f"站点 WAF 验证尚未通过（阶段：{stage}），{provider} OAuth 已停止；"
+            "本次未完成授权，保留旧认证信息。", data=data,
         )
     if link.get("need_human"):
         from browser.oauth_flow import _provider_login_message
