@@ -547,7 +547,7 @@ def test_workflow_dispatch_inputs_become_literal_argv_items(native_bash, tmp_pat
     checkin_step = workflow.split("- name: 执行签到", 1)[1].split("- name:", 1)[0]
     lines = checkin_step.splitlines()
     start = next(i for i, line in enumerate(lines) if line.strip() == "extra_args=()")
-    end = next(i for i, line in enumerate(lines) if line.strip().startswith("# 缓存仍供"))
+    end = next(i for i, line in enumerate(lines) if line.strip().startswith('result_marker='))
     block = "\n".join(line.strip() for line in lines[start:end])
     command = next(line.strip() for line in lines if line.strip().startswith("uv run python -u run.py "))
     env = _env(tmp_path, None)
@@ -566,41 +566,49 @@ def test_workflow_dispatch_inputs_become_literal_argv_items(native_bash, tmp_pat
     assert not (tmp_path / "x").exists()
 
 
-@pytest.mark.parametrize("metadata,status,fallback,version", [
-    ('{"tag_name": "v1.20.1"}', 0, None, "v1.20.1"),
-    ("", 22, None, "v1.19.28"),
-    ('{"message": "rate limited"}', 0, None, "v1.19.28"),
-    ("", 22, "v1.19.29", "v1.19.29"),
-])
-def test_version_lookup_keeps_download_url_free_of_logs(native_bash, tmp_path, metadata, status, fallback, version):
+@pytest.mark.parametrize("arch,asset", [("x86_64", "amd64"), ("aarch64", "arm64")])
+def test_proxy_installer_uses_pinned_version_and_https(native_bash, tmp_path, arch, asset):
     env = _env(tmp_path, None)
-    env.pop("MIHOMO_VERSION", None)
-    env.update(CLASH_CONFIG="proxies: []", RELEASE_METADATA=metadata, RELEASE_STATUS=str(status),
+    env.update(TEST_ARCH=arch, MIHOMO_VERSION="unreviewed-latest",
                DOWNLOAD_TRACE=(tmp_path / "download.args").as_posix())
-    if fallback is not None:
-        env["MIHOMO_VERSION"] = fallback
-    # 执行完整启动入口；所有 curl 均为本地替身，下载必然停止于记录参数处。
     stub = r'''
-uname() { printf '%s\n' x86_64; }
+uname() { printf '%s\n' "$TEST_ARCH"; }
 curl() {
-  if [ "${!#}" = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" ]; then
-    printf '%s\n' "${RELEASE_METADATA}"
-    return "${RELEASE_STATUS}"
-  fi
   printf '%s\0' "$@" > "${DOWNLOAD_TRACE}"
   return 99
 }
 '''
+    installer = (ROOT / "ci/install_mihomo.sh").read_text(encoding="utf-8")
     result = subprocess.run(
-        [native_bash, "--noprofile", "--norc"], input=stub + SCRIPT.read_text(encoding="utf-8"),
+        [native_bash, "--noprofile", "--norc"], input=stub + installer,
         cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=8,
     )
-    assert result.returncode == 0, result.stderr
-    assert "不会自动改为直连" in result.stdout
-    assert "站点将直连" not in result.stdout
+    assert result.returncode == 1
     args = _record(tmp_path / "download.args")
     assert args[-1] == (
-        f"https://github.com/MetaCubeX/mihomo/releases/download/{version}/mihomo-linux-amd64-{version}.gz"
+        f"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.28/mihomo-linux-{asset}-v1.19.28.gz"
     )
-    if version != "v1.20.1":
-        assert f"获取最新版本失败，回退到 {version}" in result.stderr
+    assert args[args.index("--proto") + 1] == "=https"
+    assert args[args.index("--proto-redir") + 1] == "=https"
+
+
+def test_proxy_installer_rejects_tampered_download_before_extracting(native_bash, tmp_path):
+    env = _env(tmp_path, None)
+    stub = r'''
+uname() { printf '%s\n' x86_64; }
+curl() {
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = '-o' ]; then printf 'tampered archive' > "$2"; return 0; fi
+    shift
+  done
+  return 2
+}
+gunzip() { touch "$RUNNER_TEMP/unpacked"; return 99; }
+'''
+    installer = (ROOT / "ci/install_mihomo.sh").read_text(encoding="utf-8")
+    result = subprocess.run([native_bash, "--noprofile", "--norc"], input=stub + installer,
+                            cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=8)
+    assert result.returncode == 1
+    assert "SHA-256" in result.stdout
+    assert not (tmp_path / "unpacked").exists()
+    assert not (tmp_path / "mihomo/mihomo").exists()

@@ -545,7 +545,7 @@ def test_invalid_file_numbers_fall_back_but_raw_values_remain_for_correction(cfg
     assert cfg.Timeouts.HTTP_REQUEST == 30
     assert cfg.Timeouts.BROWSER_TASK == 420.0
     assert cfg.OutputConfig.MAX_OUTPUT_SCAN == 4096
-    assert cfg.LogConfig.HTTP_BODY is True
+    assert cfg.LogConfig.HTTP_BODY is False
     assert cfg.RetryConfig.STATUS_CODES == frozenset({429, 500, 502, 503, 504})
     loaded = cfg.load()
     assert {name: loaded[name] for name in local} == local

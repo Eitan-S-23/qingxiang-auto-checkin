@@ -13,7 +13,6 @@
 # 环境变量：
 #   CLASH_CONFIG    完整 mihomo 配置文件内容（含 proxies/proxy-groups/rules）。
 #   PROXY_REQUIRED  设为 true 时，代理起不来则 exit 1；否则仅告警并跳过（默认 false）。
-#   MIHOMO_VERSION  可选，覆盖回退版本（默认 v1.19.28）。
 #   CLASH_DNS_MODE  system（默认）使用 Runner DNS；config 保留订阅中的自定义 DNS。
 #   PYTHON_BIN      可选，指定已安装 PyYAML 的 Python（默认优先项目虚拟环境）。
 
@@ -28,7 +27,6 @@ CONFIG_FILE="${WORK_DIR}/config.yaml"
 BIN_FILE="${WORK_DIR}/mihomo"
 PID_FILE="${WORK_DIR}/mihomo.pid"
 LOG_FILE="${WORK_DIR}/mihomo.log"
-FALLBACK_VERSION="${MIHOMO_VERSION:-v1.19.28}"
 PROXY_REQUIRED="${PROXY_REQUIRED:-false}"
 # CI 已 uv sync；单独运行脚本时也优先使用包含 PyYAML 的项目 Python。
 if [[ -z "${PYTHON_BIN:-}" ]]; then
@@ -73,42 +71,9 @@ fi
 
 mkdir -p "${WORK_DIR}"
 
-# ---- 2. 下载 mihomo ----
-detect_asset() {
-  # mihomo release 资产名形如 mihomo-linux-amd64-v1.19.28.gz
-  local arch
-  arch="$(uname -m)"
-  case "${arch}" in
-    x86_64|amd64) echo "linux-amd64" ;;
-    aarch64|arm64) echo "linux-arm64" ;;
-    *) echo "linux-amd64" ;;  # 默认 amd64
-  esac
-}
-
-resolve_version() {
-  # 取最新 release tag，失败则回退固定版本。
-  local v=""
-  v="$(curl -fsSL --max-time 15 \
-        https://api.github.com/repos/MetaCubeX/mihomo/releases/latest 2>/dev/null \
-        | grep -o '"tag_name": *"[^"]*"' | head -n1 | sed 's/.*"tag_name": *"\([^" ]*\)".*/\1/')" || true
-  if [ -z "${v}" ]; then
-    v="${FALLBACK_VERSION}"
-    # stdout 只返回版本号，否则 VERSION 的命令替换会把日志拼进下载 URL。
-    log "获取最新版本失败，回退到 ${v}" >&2
-  fi
-  echo "${v}"
-}
-
-if [ ! -x "${BIN_FILE}" ]; then
-  ASSET="$(detect_asset)"
-  VERSION="$(resolve_version)"
-  URL="https://github.com/MetaCubeX/mihomo/releases/download/${VERSION}/mihomo-${ASSET}-${VERSION}.gz"
-  log "下载 mihomo ${VERSION} (${ASSET})..."
-  if ! curl -fsSL --max-time 120 -o "${BIN_FILE}.gz" "${URL}"; then
-    give_up "mihomo 下载失败: ${URL}"
-  fi
-  gunzip -f "${BIN_FILE}.gz" || give_up "mihomo 解压失败"
-  chmod +x "${BIN_FILE}"
+# ---- 2. 安装固定版本并校验 SHA-256 ----
+if ! bash "$(dirname "${BASH_SOURCE[0]}")/install_mihomo.sh"; then
+  give_up "mihomo 安装或完整性校验失败"
 fi
 
 # ---- 3. 写 config.yaml 并强制端口约定 ----

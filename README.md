@@ -1,3 +1,22 @@
+# 轻享AI自动签到与企业微信通知
+
+本分支基于 [TheFloodDragon/auto-checkin](https://github.com/TheFloodDragon/auto-checkin) 改进。
+针对 `https://gogo.aiqingxiang.xyz/check-in` 提供只用 Python 标准库的 GitHub Actions 工作流，
+并修复原框架的凭据缓存、跨域请求及日志隐私问题。
+
+**先看 [轻享AI配置与安全说明](docs/QINGXIANG_ACTIONS.md)。**
+只需设置 `QINGXIANG_EMAIL`、`QINGXIANG_PASSWORD`、`WECOM_WEBHOOK_URL` 三个 Actions Secrets，
+然后运行「轻享AI签到与企业微信通知」。默认每天北京时间 09:17、15:17 执行。
+
+专用入口：[`qingxiang_checkin.py`](qingxiang_checkin.py)；
+工作流：[`.github/workflows/qingxiang_checkin.yml`](.github/workflows/qingxiang_checkin.yml)。
+邮箱密码每轮登录，Token 只留在内存；签到后回读确认，企微通知失败会使任务失败。
+
+下面保留通用多站点框架的说明。通用 Actions 需显式设置 Variable `ENABLE_GENERIC_CHECKIN=true` 才会运行，
+它不再跨轮保存账号 Token/OAuth 状态。专用入口无需启用通用工作流或安装下面的浏览器依赖。
+
+---
+
 # dailytask
 
 **站点无关的每日任务执行框架。** 签到只是其中一种任务——抽奖、答题、访问保活、领积分
@@ -242,7 +261,7 @@ uv run python -m apps.cli --account jisudeng --explain
 - **同一会话多副本保持一致**：Discourse 轮换 `_t` 后旧值只有约一分钟宽限。账号快照与共享态按 `_t`
   到期时间择新；OAuth 站点快照的会话失效需要回跳时，若共享态更新，就先换上共享态的提供商 Cookie。
   源自共享态的浏览器会话在收尾时把本会话最新的 `_t` 写回共享态（仅当共享态仍是这份会话，不覆盖
-  重新捕获或其他身份）。CI 中覆写文件有更新就保存缓存，即使本轮签到失败。
+  重新捕获或其他身份）。本机运行会保存覆写；本分支 CI 不再跨轮缓存账号状态，结束时会清理本轮凭据。
 
 ---
 
@@ -469,7 +488,10 @@ HTTP 层只支持 `http/https`（标准库限制），浏览器流程可用 `soc
 
 ---
 
-## 12. GitHub Actions
+## 12. GitHub Actions（通用框架）
+
+轻享专用工作流请使用 [专用说明](docs/QINGXIANG_ACTIONS.md)。通用流程先设置仓库 Variable `ENABLE_GENERIC_CHECKIN=true`。
+账号状态不再从缓存恢复或保存，轮换的 Token/OAuth 状态不会自动延续到下一轮。
 
 1. 在仓库 Secret 里配置 `ACCOUNTS`（用管理界面的「导出 GitHub Secret」生成最小化配置）
 2. 工作流自动判断是否需要浏览器（`python -m ci.detect_browser`，判据来自模板真正声明的

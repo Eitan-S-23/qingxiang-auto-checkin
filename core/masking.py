@@ -41,6 +41,7 @@ _SENSITIVE_KEYS = {
     "randstr",
     # VLESS / VMess / TUIC 的用户 ID 就是认证凭据。
     "uuid",
+    "email",
 }
 
 # 精确表挡不住新增字段：实测 api_key / client_secret / proxy_password 会被原样
@@ -81,11 +82,8 @@ def is_sensitive_key(key: str) -> bool:
 
 
 def _mask_value(value: str) -> str:
-    """保留首尾各 4 位，中间用 • 替换；过短则整体掩码。"""
-    value = value.strip()
-    if len(value) <= 8:
-        return "•" * len(value) if value else value
-    return f"{value[:4]}{'•' * 6}{value[-4:]}"
+    """Fully redact credentials, including short passwords and token fragments."""
+    return "<redacted>" if value.strip() else value
 
 
 # 预编译脱敏正则：mask_secrets 会被每行输出/每个结果字段调用，
@@ -107,6 +105,11 @@ _AUTH_RE = re.compile(r"(Authorization[\"']?\s*[:=]\s*[\"']?)(\S+)", re.IGNORECA
 _URL_CRED_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s/@]+)@")
 _JWT_RE = re.compile(r"\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?)\b")
 _SK_RE = re.compile(r"\b(sk-[A-Za-z0-9_-]{12,})\b", re.IGNORECASE)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_QUOTED_FIELD_RE = re.compile(
+    r'''(?P<prefix>["']?(?P<key>[\w-]+)["']?\s*[:=]\s*)(?P<quote>["'])'''
+    r'''(?:\\.|(?!(?P=quote))[\s\S])*(?P=quote)'''
+)
 
 
 def _mask_group2(m: re.Match) -> str:
@@ -121,6 +124,16 @@ def mask_secrets(text: str) -> str:
     """掩码文本中的 Cookie 值、Bearer token、Authorization 头等。"""
     if not text:
         return text
+
+    # A quoted password can contain spaces, commas and escaped quotes. Redact the
+    # entire value before the token-oriented patterns split it into fragments.
+    text = _QUOTED_FIELD_RE.sub(
+        lambda match: (
+            match.group("prefix") + match.group("quote") + "<redacted>" + match.group("quote")
+            if is_sensitive_key(match.group("key")) else match.group(0)
+        ),
+        text,
+    )
 
     # 1) key=value 形式的敏感 Cookie 字段
     for pattern in _COOKIE_PATTERNS:
@@ -145,6 +158,7 @@ def mask_secrets(text: str) -> str:
     # 6) 即使没有字段名，也掩码常见 JWT 和 sk-* 凭据。
     text = _JWT_RE.sub(_mask_group1, text)
     text = _SK_RE.sub(_mask_group1, text)
+    text = _EMAIL_RE.sub("<redacted-email>", text)
 
     return text
 

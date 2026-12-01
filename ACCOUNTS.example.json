@@ -39,7 +39,7 @@
     {
       "id": "example-qingxiang",
       "name": "轻享AI",
-      "base_url": "https://gogogo.aiqingxiang.xyz",
+      "base_url": "https://gogo.aiqingxiang.xyz",
       "template": "sub2api",
       "enabled": false,
       "_说明": "复用 Sub2API 每日签到，当前待配置本站凭据。在管理界面填入本站 access_token/refresh_token，或 login.args.email/password 后启用。仅执行当天签到，不补签、不兑换。",

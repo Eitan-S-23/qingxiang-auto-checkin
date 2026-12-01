@@ -23,6 +23,8 @@ from net.http import HttpClient, HttpConfig
 
 
 def _client(**overrides) -> HttpClient:
+    # These existing diagnostics tests explicitly exercise opt-in response logging.
+    overrides.setdefault("log_body", True)
     config = HttpConfig(timeout=1, max_attempts=3, backoff_base=0, backoff_cap=0, **overrides)
     return HttpClient(base_url="https://example.invalid", config=config)
 

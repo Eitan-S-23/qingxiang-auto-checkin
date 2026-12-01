@@ -425,12 +425,11 @@ class LogConfig:
 
     站点原始返回值是排查「签到到底被拒在哪一步」的第一手依据：光有一句
     「签到失败」时，既看不出是业务码拒绝、验证码不通过还是被 WAF 换了页面。
-    默认打开，但必须限长——个别接口会回整页 HTML，原样刷进 CI 日志既没法看，
-    也把真正有用的行顶掉了。
+    默认关闭以免把账号资料写进 CI 日志；临时排查时可显式打开，仍会脱敏与限长。
     """
 
     # 是否输出每次 HTTP 请求的站点原始返回值（经脱敏）
-    HTTP_BODY: bool = _env_flag("LOG_HTTP_BODY", True)
+    HTTP_BODY: bool = _env_flag("LOG_HTTP_BODY", False)
 
     # 单条原始返回值的字符上限，超出部分截断并标注
     HTTP_BODY_MAX: int = _env_int("LOG_HTTP_BODY_MAX", 600, minimum=80, maximum=20000)

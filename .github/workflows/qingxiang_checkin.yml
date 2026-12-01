@@ -1,0 +1,33 @@
+name: 轻享AI签到与企业微信通知
+
+on:
+  schedule:
+    # UTC: 北京时间 09:17 / 15:17；第二轮确认或补跑当日未成功的签到。
+    - cron: '17 1,7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qingxiang-daily-checkin
+  cancel-in-progress: false
+
+jobs:
+  checkin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 检出固定版本的工作流依赖
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: 登录、签到、回读并通知
+        env:
+          QINGXIANG_EMAIL: ${{ secrets.QINGXIANG_EMAIL }}
+          QINGXIANG_PASSWORD: ${{ secrets.QINGXIANG_PASSWORD }}
+          WECOM_WEBHOOK_URL: ${{ secrets.WECOM_WEBHOOK_URL }}
+          PYTHONIOENCODING: utf-8
+          PYTHONDONTWRITEBYTECODE: '1'
+        # Ubuntu runner 自带 Python 3；只用标准库，不安装浏览器、代理或第三方包。
+        run: python3 qingxiang_checkin.py

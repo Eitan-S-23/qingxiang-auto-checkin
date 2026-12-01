@@ -125,31 +125,51 @@ def test_browser_detection_includes_implicit_github_fallback(monkeypatch, capsys
     assert capsys.readouterr().out.strip() == "true"
 
 
-@pytest.mark.parametrize("exit_code", [2, 124])
-def test_workflow_preserves_overlay_only_renewal_when_tasks_fail(tmp_path, exit_code):
-    bash = shutil.which("bash")
-    if not bash:
-        pytest.skip("需要 Git Bash 或 Bash")
+def test_workflows_never_cache_or_upload_runtime_credentials():
+    yaml = pytest.importorskip("yaml")
+    for filename in ("auto_checkin.yml", "qingxiang_checkin.yml"):
+        workflow = yaml.safe_load((WORKFLOW.parent / filename).read_text(encoding="utf-8"))
+        assert workflow["permissions"] == {"contents": "read"}
+        for step in workflow["jobs"]["checkin"]["steps"]:
+            action = step.get("uses", "")
+            if action:
+                import re
+                assert re.fullmatch(r"[0-9a-f]{40}", action.split("@", 1)[1])
+            if "cache/" in action:
+                paths = set(step["with"]["path"].splitlines())
+                assert paths <= {"~/.cache/uv", ".venv", "~/.cache/camoufox"}
+            assert "upload-artifact" not in action
+            if "checkout@" in action:
+                assert step["with"]["persist-credentials"] is False
     text = WORKFLOW.read_text(encoding="utf-8")
-    block = text.split("      - name: 执行签到\n", 1)[1].split("\n      - name:", 1)[0]
-    script = textwrap.dedent(block.split("        run: |\n", 1)[1])
-    script = script.replace("${{ steps.detect_browser.outputs.need_browser }}", "false")
-    cache = tmp_path / ".cache-checkin"
-    cache.mkdir(exist_ok=True)
-    overlay = cache / "overlay.json"
-    overlay.write_text('{"oauth_states":{"github":{}}}', encoding="utf-8")
-    os.utime(overlay, (1, 1))
-    output = tmp_path / "step-output"
-    stub = 'uv() { touch -r "$result_marker" -d "+1 second" .cache-checkin/overlay.json; return ' + str(exit_code) + '; }\n'
-    completed = subprocess.run([bash, "-e", "-o", "pipefail", "-c", stub + script], cwd=tmp_path,
-                               env={**os.environ, "RUNNER_TEMP": tmp_path.as_posix(), "GITHUB_OUTPUT": output.as_posix(),
-                                    "RUN_ALL": "true", "CHECKIN_ACCOUNT_IDS": "", "CHECKIN_TASK_IDS": "", "OAUTH_FORCE_VERIFY": "false"},
-                               capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert "checkin-results-" not in text
+
+
+def test_ci_cleanup_removes_credentials_but_preserves_code_and_report(tmp_path):
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    step = next(x for x in workflow["jobs"]["checkin"]["steps"] if x["name"] == "清理本轮凭据和浏览器状态")
+    assert step["if"] == "always()"
+    for name in ("ACCOUNTS.json", "ACCOUNTS.json.bak-v2", "HCAPTCHA_VISION_CONFIG.json", "settings.yml"):
+        (tmp_path / name).write_text("private sentinel", encoding="utf-8")
+    for name in (".cache-checkin", ".browser_profile"):
+        (tmp_path / name).mkdir(exist_ok=True)
+        (tmp_path / name / "secret.json").write_text("private sentinel", encoding="utf-8")
+    for name in ("run.py", "ACCOUNTS.example.json", "checkin_report.md"):
+        (tmp_path / name).write_text("keep", encoding="utf-8")
+    completed = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path,
+                               capture_output=True, text=True, timeout=10)
     assert completed.returncode == 0, completed.stderr
-    outputs = output.read_text(encoding="utf-8")
-    assert f"exit_code={exit_code}\n" in outputs
-    assert "result_fresh=false\n" in outputs and "overlay_fresh=true\n" in outputs
-    cache_step = text.split("      - name: 保存本次签到结果缓存\n", 1)[1].split("\n      - name:", 1)[0]
-    assert "if: always()" in cache_step
-    assert "|| steps.checkin.outputs.overlay_fresh == 'true'" in cache_step
-    assert "path: .cache-checkin" in cache_step
+    assert {p.name for p in tmp_path.iterdir()} == {"run.py", "ACCOUNTS.example.json", "checkin_report.md"}
+
+
+def test_qingxiang_workflow_only_exposes_required_secrets_to_execution():
+    yaml = pytest.importorskip("yaml")
+    workflow = yaml.safe_load((WORKFLOW.parent / "qingxiang_checkin.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["checkin"]["steps"]
+    assert len(steps) == 2
+    assert "env" not in steps[0]
+    assert set(k for k in steps[1]["env"] if not k.startswith("PYTHON")) == {
+        "QINGXIANG_EMAIL", "QINGXIANG_PASSWORD", "WECOM_WEBHOOK_URL",
+    }
+    assert "cache" not in str(steps).lower()

@@ -28,17 +28,24 @@ on:
         required: false
         default: false
 
+permissions:
+  contents: read
+
 concurrency:
   group: auto-checkin
   cancel-in-progress: false
 
 jobs:
   checkin:
-    runs-on: ubuntu-latest
+    # 轻享专用工作流默认启用；通用多站点运行需单独开启。
+    if: vars.ENABLE_GENERIC_CHECKIN == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
       TZ: Asia/Shanghai
+      CHECKIN_LOG_HTTP_BODY: 'false'
       CHECKIN_HEADLESS: 'false'
       CHECKIN_PROXY: ${{ secrets.CHECKIN_PROXY }}
       SETTINGS: ${{ secrets.SETTINGS }}
@@ -57,26 +64,19 @@ jobs:
     steps:
       - name: 检出代码
         id: checkout
-        uses: actions/checkout@v7
-
-      - name: 恢复上次签到结果缓存
-        id: results_cache
-        uses: actions/cache/restore@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          path: .cache-checkin
-          key: ${{ runner.os }}-checkin-results-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ runner.os }}-checkin-results-
+          persist-credentials: false
 
       - name: 设置 uv
         id: setup_uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
         with:
-          version: "latest"
+          version: "0.13.10"
 
       - name: 设置 Python
         id: setup_python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
 
@@ -84,7 +84,7 @@ jobs:
       # actions/cache 的 post-if: success() 会让保存步骤永远被跳过，
       # 依赖每轮都要重新下载编译。
       - name: 恢复 uv 依赖缓存
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: uv_cache
         with:
           path: |
@@ -100,7 +100,7 @@ jobs:
 
       - name: 保存 uv 依赖缓存
         if: steps.uv_sync.outcome == 'success' && steps.uv_cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cache/uv
@@ -232,7 +232,7 @@ jobs:
       # 每轮重新下载浏览器不仅慢，还会持续消耗 GitHub API 配额触发限流。
       - name: 恢复 Camoufox 浏览器缓存
         if: steps.detect_browser.outputs.need_browser == 'true' && (vars.CHECKIN_BROWSER != 'edge' || vars.CHECKIN_BROWSER_ENGINES != '')
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         id: camoufox-cache
         with:
           path: ~/.cache/camoufox
@@ -262,7 +262,7 @@ jobs:
       # 紧跟安装之后保存：此时浏览器已就绪，且尚未进入可能失败的签到步骤。
       - name: 保存 Camoufox 浏览器缓存
         if: steps.camoufox-fetch.outcome == 'success' && (vars.CHECKIN_BROWSER != 'edge' || vars.CHECKIN_BROWSER_ENGINES != '') && steps.camoufox-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/camoufox
           key: ${{ runner.os }}-camoufox-${{ steps.camoufox-version.outputs.version }}
@@ -319,7 +319,7 @@ jobs:
           if [ "${OAUTH_FORCE_VERIFY:-false}" = "true" ]; then
             extra_args+=(--oauth-force-verify)
           fi
-          # 缓存仍供 --retry-failed 读取，但报告只能使用本轮写回的结果。
+          # 运行状态不恢复或上传缓存；报告只读取本轮写回的结果。
           result_marker="$RUNNER_TEMP/checkin-started"
           touch "$result_marker"
           set +e
@@ -337,14 +337,6 @@ jobs:
           else
             echo "result_fresh=false" >> "$GITHUB_OUTPUT"
           fi
-          # LinuxDO/GitHub 共享会话续期会轮换认证 Cookie：覆写文件有更新就必须保存，
-          # 即使本轮签到没写出结果，否则下次恢复的是已作废的旧登录态。
-          if [ -f .cache-checkin/overlay.json ] && [ .cache-checkin/overlay.json -nt "$result_marker" ]; then
-            echo "overlay_fresh=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "overlay_fresh=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: 停止 Clash 代理
         id: stop_proxy
         if: always()
@@ -360,13 +352,6 @@ jobs:
         # 报告只依赖标准库；安装依赖失败时也不能再次触发 uv 同步。
         run: python -m ci.report --result-fresh "$RESULT_FRESH" --exit-code "$CHECKIN_EXIT_CODE"
 
-      - name: 保存本次签到结果缓存
-        if: always() && ((steps.checkin.outputs.result_fresh == 'true' && steps.report.outcome == 'success') || steps.checkin.outputs.overlay_fresh == 'true')
-        uses: actions/cache/save@v6
-        with:
-          path: .cache-checkin
-          key: ${{ runner.os }}-checkin-results-${{ github.run_id }}-${{ github.run_attempt }}
-
       - name: 输出报告
         if: always()
         run: |
@@ -375,6 +360,20 @@ jobs:
           else
             echo "未生成签到报告" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: 清理本轮凭据和浏览器状态
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          for name in ('.cache-checkin', '.browser_profile'):
+              shutil.rmtree(name, ignore_errors=True)
+          for pattern in ('ACCOUNTS.json*', '.ACCOUNTS.json.*', 'HCAPTCHA_VISION_CONFIG.json', 'settings*.yml', 'settings*.yaml', 'settings*.json'):
+              for path in Path('.').glob(pattern):
+                  if path.is_file():
+                      path.unlink()
+          PY
 
       - name: 检查签到结果
         if: always()

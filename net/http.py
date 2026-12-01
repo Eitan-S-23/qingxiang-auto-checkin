@@ -47,6 +47,26 @@ SESSION_COOKIE_NAMES = frozenset(
     {"session", "newapi_session", "new-api-session", "new_api_session"}
 )
 
+
+def _origin(url: str) -> tuple[str, str, int]:
+    """Canonical origin; credentials in URLs are never accepted."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+            raise ValueError
+        return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        raise ConfigError("请求地址必须是有效的 HTTP(S) 地址，且不能包含凭据") from None
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep authentication on its original origin, including scheme and port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(req.full_url) != _origin(newurl):
+            raise TaskError("已阻止跨域或 HTTPS 降级重定向，认证信息未发送到新地址", reason="blocked")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 # IP 必须直接作为封禁对象；不能拼接「账号被封禁」与旁边的 IP 信息来猜测。
 _IP_BLOCK_RE = re.compile(
     r"(?<![a-z0-9_])ip(?:\s+address)?\s*"
@@ -66,7 +86,7 @@ class HttpConfig:
     verify_ssl: bool = True
     user_agent: str = DEFAULT_USER_AGENT
     #: 是否记录站点原始返回值（经脱敏与限长）。签到失败时最有用的信息就是它。
-    log_body: bool = True
+    log_body: bool = False
     log_body_max: int = 600
 
     @classmethod
@@ -337,8 +357,13 @@ class HttpClient:
     def resolve(self, path: str) -> str:
         text = str(path or "").strip()
         if text.startswith(("http://", "https://")):
-            return text
-        return urljoin(self.base_url.rstrip("/") + "/", text.lstrip("/"))
+            target = text
+        else:
+            target = urljoin(self.base_url.rstrip("/") + "/", text.lstrip("/"))
+        target_origin = _origin(target)
+        if self.base_url and target_origin != _origin(self.base_url):
+            raise ConfigError("已阻止向账号所属站点以外的地址发送请求")
+        return target
 
     # ── 内部 ────────────────────────────────────────────────────────────
     def _once(
@@ -516,7 +541,7 @@ class HttpClient:
                 pass
 
     def _opener(self) -> urllib.request.OpenerDirector:
-        handlers: list[urllib.request.BaseHandler] = []
+        handlers: list[urllib.request.BaseHandler] = [SameOriginRedirectHandler()]
         if self.cookie_jar is not None:
             handlers.append(urllib.request.HTTPCookieProcessor(self.cookie_jar))
         if not self.config.verify_ssl:
@@ -820,6 +845,9 @@ def _decode(body: bytes, content_encoding: str = "") -> str:
 
 
 def _brief(payload: Any, limit: int) -> str:
+    from core.masking import sanitize_data
+
+    payload = sanitize_data(payload)
     if isinstance(payload, (dict, list)):
         try:
             text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)

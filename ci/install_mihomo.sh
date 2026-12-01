@@ -6,7 +6,7 @@ set -euo pipefail
 
 WORK_DIR="${RUNNER_TEMP:-/tmp}/mihomo"
 BIN_FILE="${WORK_DIR}/mihomo"
-FALLBACK_VERSION="${MIHOMO_VERSION:-v1.19.28}"
+VERSION="v1.19.28"
 
 log() { printf '[install_mihomo] %s\n' "$*"; }
 
@@ -17,23 +17,10 @@ fail() {
 
 detect_asset() {
   case "$(uname -m)" in
-    x86_64|amd64) printf '%s\n' 'linux-amd64' ;;
-    aarch64|arm64) printf '%s\n' 'linux-arm64' ;;
+    x86_64|amd64) ASSET='linux-amd64'; EXPECTED_SHA256='d5967e079d9f793515a5a8193aabda455f7e012427eccd567dbc4f2f15498204' ;;
+    aarch64|arm64) ASSET='linux-arm64'; EXPECTED_SHA256='2474450cd1c41dfa53036a54a4e85579f493d3af524d86c3d4b8e2b240b56cd2' ;;
     *) fail "不支持的运行架构: $(uname -m)" ;;
   esac
-}
-
-resolve_version() {
-  local version=""
-  version="$(curl -fsSL --max-time 15 \
-    https://api.github.com/repos/MetaCubeX/mihomo/releases/latest 2>/dev/null \
-    | grep -o '"tag_name": *"[^"]*"' | head -n1 \
-    | sed 's/.*"tag_name": *"\([^" ]*\)".*/\1/')" || true
-  if [ -z "${version}" ]; then
-    version="${FALLBACK_VERSION}"
-    log "获取最新版本失败，使用回退版本 ${version}" >&2
-  fi
-  printf '%s\n' "${version}"
 }
 
 mkdir -p "${WORK_DIR}"
@@ -42,13 +29,14 @@ if [ -x "${BIN_FILE}" ]; then
   exit 0
 fi
 
-asset="$(detect_asset)"
-version="$(resolve_version)"
-url="https://github.com/MetaCubeX/mihomo/releases/download/${version}/mihomo-${asset}-${version}.gz"
+detect_asset
+url="https://github.com/MetaCubeX/mihomo/releases/download/${VERSION}/mihomo-${ASSET}-${VERSION}.gz"
 tmp="${BIN_FILE}.gz.$$"
-log "下载 mihomo ${version} (${asset})..."
-trap 'rm -f -- "${tmp}"' EXIT
-curl -fsSL --max-time 120 -o "${tmp}" "${url}" || fail "mihomo 下载失败"
+log "下载 mihomo ${VERSION} (${ASSET})..."
+trap 'rm -f -- "${tmp}" "${BIN_FILE}.new"' EXIT
+curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "${tmp}" "${url}" || fail "mihomo 下载失败"
+# Digests pinned from the v1.19.28 GitHub release assets; updates require code review.
+printf '%s  %s\n' "${EXPECTED_SHA256}" "${tmp}" | sha256sum -c - >/dev/null || fail "mihomo SHA-256 校验失败，拒绝执行"
 gunzip -c "${tmp}" > "${BIN_FILE}.new" || fail "mihomo 解压失败"
 chmod 700 "${BIN_FILE}.new"
 mv -f "${BIN_FILE}.new" "${BIN_FILE}"
