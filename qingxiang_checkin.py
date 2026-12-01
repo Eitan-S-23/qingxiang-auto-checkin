@@ -219,13 +219,16 @@ def run_link(env: Mapping[str, str]) -> str:
     return ""
 
 
-def render(result: Result, link: str = "") -> str:
+def render(result: Result, link: str = "", *, include_amounts: bool = False) -> str:
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
     lines = ["轻享AI每日签到", f"北京时间：{stamp}", f"结果：{result.message}"]
-    for label, value in (("今日奖励", result.reward), ("账户余额", result.balance)):
-        if value is not None:
-            number = format(value, ".6f").rstrip("0").rstrip(".") or "0"
-            lines.append(f"{label}：${number}")
+    # Logs and job summaries are public in a public repository. Amounts belong
+    # only in the notification sent to the configured WeCom group.
+    if include_amounts:
+        for label, value in (("今日奖励", result.reward), ("账户余额", result.balance)):
+            if value is not None:
+                number = format(value, ".6f").rstrip("0").rstrip(".") or "0"
+                lines.append(f"{label}：${number}")
     if link:
         lines.append("运行记录：" + link)
     return "\n".join(lines)
@@ -248,12 +251,13 @@ def main(env: Mapping[str, str] | None = None) -> int:
         # Raw exceptions can include a webhook URL, credentials or server echoes.
         result = Result("failed", "运行发生内部错误，已隐藏可能包含凭据的诊断信息")
 
-    text = render(result, run_link(env))
-    print(text, flush=True)
+    link = run_link(env)
+    public_text = render(result, link)
+    print(public_text, flush=True)
     notified = False
     if webhook_ready:
         try:
-            send_wecom(webhook, text)
+            send_wecom(webhook, render(result, link, include_amounts=True))
             notified = True
             print("企业微信已确认接收通知", flush=True)
         except Exception:
@@ -264,7 +268,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     if summary:
         try:
             with Path(summary).open("a", encoding="utf-8") as handle:
-                handle.write(text + "\n\n" + notification + "\n")
+                handle.write(public_text + "\n\n" + notification + "\n")
         except OSError:
             summary_ok = False
             print("无法写入 Actions 摘要", flush=True)

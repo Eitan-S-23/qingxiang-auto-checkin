@@ -177,18 +177,26 @@ class NotificationTests(unittest.TestCase):
             for text in texts:
                 for private in [FAKE_EMAIL, FAKE_PASSWORD, FAKE_TOKEN, FAKE_WEBHOOK, "TEST-ONLY-REFRESH-TOKEN"]:
                     self.assertNotIn(private, text)
-            self.assertIn("$0.12", texts[0])
+            for public_text in texts[:2]:
+                for private_amount in ("今日奖励", "账户余额", "$0.12", "$3"):
+                    self.assertNotIn(private_amount, public_text)
+                self.assertIn("签到成功", public_text)
+            self.assertIn("今日奖励：$0.12", texts[2])
+            self.assertIn("账户余额：$3", texts[2])
             self.assertIn("https://github.com/example/checkin/actions/runs/123", texts[0])
 
     def test_notification_failure_fails_job_without_repeating_checkin(self):
         env = {"QINGXIANG_EMAIL": FAKE_EMAIL, "QINGXIANG_PASSWORD": FAKE_PASSWORD,
                "WECOM_WEBHOOK_URL": FAKE_WEBHOOK}
-        with patch.object(app, "check_in", return_value=app.Result("success", "签到成功")) as check:
-            with patch.object(app, "send_wecom", side_effect=RuntimeError(FAKE_WEBHOOK)):
+        result = app.Result("success", "签到成功", Decimal("0.12"), Decimal("987.65"))
+        with patch.object(app, "check_in", return_value=result) as check:
+            with patch.object(app, "send_wecom", side_effect=RuntimeError(FAKE_WEBHOOK + " $987.65")):
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(app.main(env), 1)
             check.assert_called_once()
         self.assertNotIn(FAKE_WEBHOOK, output.getvalue())
+        for private_amount in ("今日奖励", "账户余额", "$0.12", "$987.65"):
+            self.assertNotIn(private_amount, output.getvalue())
 
     def test_missing_credentials_notify_without_logging_in(self):
         with patch.object(app, "SiteClient") as client, patch.object(app, "send_wecom") as send:
