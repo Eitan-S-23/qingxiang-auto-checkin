@@ -3,7 +3,7 @@ name: 轻享AI签到与企业微信通知
 on:
   schedule:
     # UTC: 北京时间 09:17 / 15:17；第二轮确认或补跑当日未成功的签到。
-    - cron: '17 1,7 * * *'
+    - cron: '27 */8 * * *'
   workflow_dispatch:
 
 permissions:
