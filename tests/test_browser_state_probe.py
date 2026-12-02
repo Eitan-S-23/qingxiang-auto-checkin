@@ -109,7 +109,7 @@ def test_waf_pending_stops_rounds_and_read_user_without_navigation_replay(monkey
     from browser import bypass, waf
     from solvers.registry import SolveResult
 
-    page = SimpleNamespace(url=BASE_URL, content=AsyncMock(return_value="Just a moment"))
+    page = SimpleNamespace(url=BASE_URL, content=AsyncMock(return_value="<html><title>Just a moment</title></html>"))
     goto = AsyncMock()
     result = SolveResult(False, reason="click_unconfirmed", data={"status": "click_unconfirmed",
                          "stage": "input", "preserve_page": True, "retry_allowed": False, "generation": "g1"})

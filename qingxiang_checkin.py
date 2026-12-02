@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""轻享AI每日签到和企业微信通知。仅使用标准库；凭据只保存在进程内。"""
+"""轻享AI / ChatflowsAI 按需签到和企业微信汇总。仅使用标准库，凭据只留在内存。"""
 
 from __future__ import annotations
 
@@ -19,12 +19,32 @@ from pathlib import Path
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-BASE_URL = "https://gogo.aiqingxiang.xyz"
 LOGIN_PATH = "/api/v1/auth/login"
-STATUS_PATH = "/api/v1/check-in/status"
-CHECKIN_PATH = "/api/v1/check-in"
 MAX_RESPONSE_BYTES = 1024 * 1024
 TIMEOUT = 20
+
+
+@dataclass(frozen=True)
+class Site:
+    key: str
+    name: str
+    base_url: str
+    page_path: str
+    status_path: str
+    checkin_path: str
+    email_env: str
+    password_env: str
+
+
+QINGXIANG = Site(
+    "qingxiang", "轻享AI", "https://gogo.aiqingxiang.xyz", "/check-in",
+    "/api/v1/check-in/status", "/api/v1/check-in", "QINGXIANG_EMAIL", "QINGXIANG_PASSWORD",
+)
+CHATFLOWS = Site(
+    "chatflows", "ChatflowsAI", "https://ai.chatflowsai.com", "/checkin/",
+    "/api/checkin/status", "/api/checkin", "CHATFLOWS_EMAIL", "CHATFLOWS_PASSWORD",
+)
+SITES = (QINGXIANG, CHATFLOWS)
 
 
 class SafeError(Exception):
@@ -80,22 +100,26 @@ def request_json(opener, url: str, *, method: str = "GET", body=None, headers=No
 
 
 class SiteClient:
-    def __init__(self):
+    def __init__(self, site: Site = QINGXIANG):
+        self.site = site
         self.opener = new_opener()
         self.token = ""
+        self.account = ""
 
     def request(self, method: str, path: str, body=None) -> dict[str, Any]:
         if (method, path) not in {
-            ("POST", LOGIN_PATH), ("GET", STATUS_PATH), ("POST", CHECKIN_PATH),
+            ("POST", LOGIN_PATH), ("GET", self.site.status_path), ("POST", self.site.checkin_path),
         }:
-            raise SafeError("请求不在轻享AI签到接口白名单内")
-        headers = {"Origin": BASE_URL, "Referer": BASE_URL + "/check-in"}
+            raise SafeError("请求不在本站签到接口白名单内")
+        headers = {"Origin": self.site.base_url, "Referer": self.site.base_url + self.site.page_path}
+        if self.site.key == "chatflows":
+            headers["Content-Type"] = "application/json"
         if self.token and path != LOGIN_PATH:
             headers["Authorization"] = "Bearer " + self.token
         attempts = 2 if method == "GET" else 1
         for attempt in range(attempts):
             try:
-                payload = request_json(self.opener, BASE_URL + path, method=method, body=body, headers=headers)
+                payload = request_json(self.opener, self.site.base_url + path, method=method, body=body, headers=headers)
                 break
             except RequestError:
                 if attempt + 1 == attempts:
@@ -118,7 +142,33 @@ class Result:
 
     @property
     def ok(self) -> bool:
-        return self.status in {"success", "already_done", "confirmed"}
+        return self.status in {"success", "already_done", "confirmed", "skipped"}
+
+
+@dataclass(frozen=True)
+class SiteResult:
+    site: Site
+    result: Result
+    account: str = ""
+
+
+def account_text(value: Any) -> str:
+    """Only selected identity fields may enter private notifications, on a single line."""
+    return " ".join(value.split())[:254] if isinstance(value, str) else ""
+
+
+def account_label(login: Mapping[str, Any], configured: str) -> str:
+    user = login.get("user")
+    user = user if isinstance(user, dict) else {}
+    for value in (user.get("email"), login.get("email"), configured):
+        email = account_text(value)
+        if re.fullmatch(r"[^\s@]+@[^\s@]+", email):
+            return email
+    for value in (user.get("username"), user.get("name"), login.get("username"), login.get("name"), configured):
+        name = account_text(value)
+        if name:
+            return name
+    return "未知账户"
 
 
 def amount(value: Any) -> Decimal | None:
@@ -134,16 +184,24 @@ def amount(value: Any) -> Decimal | None:
 
 
 def read_status(client) -> dict[str, Any]:
-    status = client.request("GET", STATUS_PATH)
+    status = client.request("GET", client.site.status_path)
+    if client.site.key == "chatflows":
+        if type(status.get("can_checkin")) is not bool:
+            raise RequestError("签到状态字段缺失或格式异常，无法确认签到状态")
+        if not isinstance(status.get("period_key"), str) or not status["period_key"].strip():
+            raise RequestError("无法确认当前签到周期，已停止处理")
+        return status
     if type(status.get("checked_in_today")) is not bool or type(status.get("enabled")) is not bool:
-        raise RequestError("签到状态字段缺失或格式异常，未提交签到")
+        raise RequestError("签到状态字段缺失或格式异常，无法确认签到状态")
     if "turnstile_required" in status and type(status["turnstile_required"]) is not bool:
-        raise RequestError("无法确认账号的验证码要求，未提交签到")
+        raise RequestError("无法确认账号的验证码要求，已停止处理")
     return status
 
 
 def check_in(client, email: str, password: str) -> Result:
+    client.account = account_label({}, email)
     login = client.request("POST", LOGIN_PATH, {"email": email, "password": password})
+    client.account = account_label(login, email)
     if login.get("requires_2fa") is True:
         raise SafeError("账号要求二次验证，请先在网页处理；未尝试绕过验证")
     token = login.get("access_token")
@@ -153,6 +211,8 @@ def check_in(client, email: str, password: str) -> Result:
     # refresh_token intentionally stays unused: every scheduled run logs in afresh.
     del login
     try:
+        if client.site.key == "chatflows":
+            return check_in_chatflows(client)
         before = read_status(client)
         if before["checked_in_today"]:
             return Result("already_done", "今天已经签到", amount(before.get("today_reward")), amount(before.get("balance")))
@@ -163,7 +223,7 @@ def check_in(client, email: str, password: str) -> Result:
 
         receipt = None
         try:
-            receipt = client.request("POST", CHECKIN_PATH)
+            receipt = client.request("POST", client.site.checkin_path)
         except RequestError:
             # The server may have committed before the connection broke. Read back;
             # never repeat the POST in this run, including after a 409 or timeout.
@@ -182,6 +242,29 @@ def check_in(client, email: str, password: str) -> Result:
         return Result("success", "签到成功，已回读确认", reward, balance)
     finally:
         client.token = ""
+
+
+def check_in_chatflows(client) -> Result:
+    before = read_status(client)
+    if not before["can_checkin"]:
+        return Result("already_done", "本轮已经签到", balance=amount(before.get("balance")))
+
+    receipt = None
+    try:
+        receipt = client.request("POST", client.site.checkin_path)
+    except RequestError:
+        # Includes HTTP 409 and timeouts: read back instead of submitting twice.
+        pass
+    after = read_status(client)
+    if after["period_key"] != before["period_key"]:
+        return Result("failed", "签到周期已变化，无法确认本轮签到；本次不重复提交")
+    if after["can_checkin"]:
+        return Result("failed", "回读状态仍可签到，未确认成功；本次不重复提交")
+    reward = amount(receipt.get("amount")) if receipt is not None else None
+    balance = amount(after.get("balance"))
+    if receipt is None:
+        return Result("confirmed", "提交响应未确认，回读已确认本轮签到", reward, balance)
+    return Result("success", "签到成功，已回读确认", reward, balance)
 
 
 def validate_webhook(url: str) -> str:
@@ -219,16 +302,23 @@ def run_link(env: Mapping[str, str]) -> str:
     return ""
 
 
-def render(result: Result, link: str = "", *, include_amounts: bool = False) -> str:
+def render(results: list[SiteResult], link: str = "", *, include_private: bool = False) -> str:
     stamp = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
-    lines = ["轻享AI每日签到", f"北京时间：{stamp}", f"结果：{result.message}"]
-    # Logs and job summaries are public in a public repository. Amounts belong
-    # only in the notification sent to the configured WeCom group.
-    if include_amounts:
-        for label, value in (("今日奖励", result.reward), ("账户余额", result.balance)):
-            if value is not None:
-                number = format(value, ".6f").rstrip("0").rstrip(".") or "0"
-                lines.append(f"{label}：${number}")
+    lines = ["AI站点签到汇总", f"北京时间：{stamp}"]
+    for entry in results:
+        site, result = entry.site, entry.result
+        lines.extend(["", f"站点：{site.name}"])
+        # Account identity and amounts belong only in the private WeCom message.
+        if include_private:
+            lines.append(f"账户：{entry.account or '未配置'}")
+        lines.append(f"结果：{result.message}")
+        if include_private:
+            reward_label = "本轮奖励" if site.key == "chatflows" else "今日奖励"
+            for label, value in ((reward_label, result.reward), ("账户余额", result.balance)):
+                if value is not None:
+                    number = format(value, ".6f").rstrip("0").rstrip(".") or "0"
+                    formatted = f"{number} 额度" if site.key == "chatflows" else f"${number}"
+                    lines.append(f"{label}：{formatted}")
     if link:
         lines.append("运行记录：" + link)
     return "\n".join(lines)
@@ -236,33 +326,49 @@ def render(result: Result, link: str = "", *, include_amounts: bool = False) -> 
 
 def main(env: Mapping[str, str] | None = None) -> int:
     env = os.environ if env is None else env
-    webhook = env.get("WECOM_WEBHOOK_URL", "").strip()
-    webhook_ready = False
-    try:
-        validate_webhook(webhook)
-        webhook_ready = True
-        email, password = env.get("QINGXIANG_EMAIL", "").strip(), env.get("QINGXIANG_PASSWORD", "")
-        if not email or not password:
-            raise SafeError("缺少 QINGXIANG_EMAIL 或 QINGXIANG_PASSWORD，请设置 Actions Secrets")
-        result = check_in(SiteClient(), email, password)
-    except SafeError as exc:
-        result = Result("failed", str(exc))
-    except Exception:
-        # Raw exceptions can include a webhook URL, credentials or server echoes.
-        result = Result("failed", "运行发生内部错误，已隐藏可能包含凭据的诊断信息")
+    results: list[SiteResult] = []
+    for site in SITES:
+        email, password = env.get(site.email_env, "").strip(), env.get(site.password_env, "")
+        account = account_label({}, email) if email else ""
+        missing = [name for name, value in ((site.email_env, email), (site.password_env, password)) if not value]
+        if missing:
+            result = Result("skipped", "已跳过：未配置 " + " / ".join(missing))
+        else:
+            client = None
+            try:
+                client = SiteClient(site)
+                client.account = account
+                result = check_in(client, email, password)
+            except SafeError as exc:
+                result = Result("failed", str(exc))
+            except Exception:
+                # Raw exceptions can include credentials or server echoes.
+                result = Result("failed", "运行发生内部错误，已隐藏可能包含凭据的诊断信息")
+            finally:
+                if client is not None:
+                    account = client.account
+                    client.token = ""
+        results.append(SiteResult(site, result, account))
 
     link = run_link(env)
-    public_text = render(result, link)
+    public_text = render(results, link)
     print(public_text, flush=True)
-    notified = False
-    if webhook_ready:
+    notification_needed = any(entry.result.status != "skipped" for entry in results)
+    notified = not notification_needed
+    notification = "企业微信：无需通知（没有配置完整的站点）"
+    if notification_needed:
         try:
-            send_wecom(webhook, render(result, link, include_amounts=True))
+            webhook = env.get("WECOM_WEBHOOK_URL", "").strip()
+            send_wecom(webhook, render(results, link, include_private=True))
             notified = True
-            print("企业微信已确认接收通知", flush=True)
+            notification = "企业微信：已确认接收"
+        except SafeError as exc:
+            notification = "企业微信：未确认接收"
+            print(str(exc), flush=True)
         except Exception:
+            notification = "企业微信：未确认接收"
             print("企业微信通知失败；为保护 webhook 密钥，未输出请求地址或响应正文", flush=True)
-    notification = "企业微信：已确认接收" if notified else "企业微信：未确认接收"
+    print(notification, flush=True)
     summary = env.get("GITHUB_STEP_SUMMARY", "")
     summary_ok = True
     if summary:
@@ -272,7 +378,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
         except OSError:
             summary_ok = False
             print("无法写入 Actions 摘要", flush=True)
-    return 0 if result.ok and notified and summary_ok else 1
+    return 0 if all(entry.result.ok for entry in results) and notified and summary_ok else 1
 
 
 if __name__ == "__main__":

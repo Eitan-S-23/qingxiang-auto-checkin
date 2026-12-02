@@ -821,15 +821,16 @@ def test_workflow_final_check_propagates_task_failure_codes(tmp_path, exit_code,
     assert completed.returncode == expected, completed.stderr
 
 
-def test_workflow_report_and_cache_require_current_run_evidence() -> None:
+def test_workflow_report_requires_current_run_evidence_without_runtime_cache() -> None:
     report_step = _workflow_step("生成签到报告")
     assert 'python -m ci.report --result-fresh "$RESULT_FRESH" --exit-code "$CHECKIN_EXIT_CODE"' in report_step
     assert "uv run" not in report_step
     assert "RESULT_FRESH: ${{ steps.checkin.outputs.result_fresh }}" in report_step
     assert "CHECKIN_EXIT_CODE: ${{ steps.checkin.outputs.exit_code }}" in report_step
-    cache_step = _workflow_step("保存本次签到结果缓存")
-    assert "steps.checkin.outputs.result_fresh == 'true'" in cache_step
-    assert "steps.report.outcome == 'success'" in cache_step
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/auto_checkin.yml"
+    text = workflow.read_text(encoding="utf-8")
+    assert "保存本次签到结果缓存" not in text
+    assert "checkin-results-" not in text
 
 
 def test_stage_logs_are_filtered_per_task() -> None:
