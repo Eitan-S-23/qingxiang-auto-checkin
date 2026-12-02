@@ -49,10 +49,13 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
-      - name: Install system libraries for offscreen Qt tests
+      - name: Install system libraries and the Arial font used by OCR fixtures
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libopengl0 libgl1 libxkbcommon0 libdbus-1-3
+          sudo -E apt-get install -y --no-install-recommends libegl1 libopengl0 libgl1 libxkbcommon0 libdbus-1-3 ttf-mscorefonts-installer
+          test -r /usr/share/fonts/truetype/msttcorefonts/Arial_Bold.ttf
       - name: Install locked test and GUI dependencies
         run: uv sync --locked --extra dev --extra gui
       - name: Lint changed Python files
