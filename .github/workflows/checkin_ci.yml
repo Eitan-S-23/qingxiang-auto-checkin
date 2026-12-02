@@ -49,16 +49,46 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
-      - name: Install system libraries and the Arial font used by OCR fixtures
-        env:
-          DEBIAN_FRONTEND: noninteractive
+      - name: Install system libraries for offscreen Qt tests
         run: |
           sudo apt-get update
-          sudo -E apt-get install -y --no-install-recommends libegl1 libopengl0 libgl1 libxkbcommon0 libdbus-1-3 ttf-mscorefonts-installer
-          test -r /usr/share/fonts/truetype/msttcorefonts/Arial_Bold.ttf
+          sudo apt-get install -y --no-install-recommends libegl1 libopengl0 libgl1 libxkbcommon0 libdbus-1-3
       - name: Install locked test and GUI dependencies
         run: uv sync --locked --extra dev --extra gui
       - name: Lint changed Python files
-        run: uv run ruff check qingxiang_checkin.py tests/test_qingxiang_standalone.py tests/test_ci_workflow.py
-      - name: Run complete offline regression suite
-        run: uv run pytest -q
+        run: >-
+          uv run ruff check qingxiang_checkin.py tests/test_qingxiang_standalone.py
+          tests/test_ci_workflow.py tests/test_batch_runner.py tests/test_browser_state_probe.py
+      - name: Run offline regression suite (Arial rendering is covered on Windows)
+        run: >-
+          uv run pytest -q
+          --ignore=tests/test_captcha_generator.py
+          --ignore=tests/test_captcha_matcher.py
+          --ignore=tests/test_captcha_preprocess.py
+
+  ocr:
+    name: OCR regression with Arial
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          version: '0.13.10'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Verify the font required by the checked-in OCR templates
+        run: |
+          if (-not (Test-Path 'C:/Windows/Fonts/arialbd.ttf')) { throw 'Arial Bold is required for OCR regression' }
+      - name: Install locked test dependencies
+        run: uv sync --locked --extra dev
+      - name: Run the complete Arial-dependent OCR test modules
+        run: >-
+          uv run pytest -q tests/test_captcha_generator.py
+          tests/test_captcha_matcher.py tests/test_captcha_preprocess.py
