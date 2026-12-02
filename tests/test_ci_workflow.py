@@ -170,6 +170,6 @@ def test_qingxiang_workflow_only_exposes_required_secrets_to_execution():
     assert len(steps) == 2
     assert "env" not in steps[0]
     assert set(k for k in steps[1]["env"] if not k.startswith("PYTHON")) == {
-        "QINGXIANG_EMAIL", "QINGXIANG_PASSWORD", "WECOM_WEBHOOK_URL",
+        "QINGXIANG_EMAIL", "QINGXIANG_PASSWORD", "CHATFLOWS_EMAIL", "CHATFLOWS_PASSWORD", "WECOM_WEBHOOK_URL",
     }
     assert "cache" not in str(steps).lower()
